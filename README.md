@@ -1,4 +1,4 @@
-# switch2mouse
+# switch2mouse: Nintendo Switch 2 and Switch 1 Pro Controller as a mouse on Windows
 
 Use a **Nintendo Switch 2 Pro Controller** or a **Switch 1 Pro Controller** (wired, USB) as a mouse on Windows, without Steam.
 One small C file, a settings file and two short install scripts. No drivers to install, no network
