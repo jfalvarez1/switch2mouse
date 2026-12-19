@@ -1,6 +1,6 @@
 # switch2mouse
 
-Use a **Nintendo Switch 2 Pro Controller** (wired, USB) as a mouse on Windows, without Steam.
+Use a **Nintendo Switch 2 Pro Controller** or a **Switch 1 Pro Controller** (wired, USB) as a mouse on Windows, without Steam.
 One small C file, a settings file and two short install scripts. No drivers to install, no network
 access, nothing runs in the background except switch2mouse itself (about 100 KB, most of it icons).
 
@@ -32,7 +32,7 @@ one** in controller mode, and a **grey outline** of a controller when none is co
 The icons are drawn by `icon/make_icons.ps1`; run
 `powershell -NoProfile -ExecutionPolicy Bypass -File icon\make_icons.ps1` after changing them.
 
-Tested on Windows 11 with a Switch 2 Pro Controller connected by USB cable.
+Tested on Windows 11 with a Switch 2 Pro Controller and a Switch 1 Pro Controller connected by USB cable.
 
 ---
 
@@ -316,6 +316,7 @@ is not touched; delete it yourself if you like.
 | Problem | What to do |
 |---|---|
 | Nothing happens, lights don't change | Make sure it is plugged in by **USB** (Bluetooth is not supported) with a cable that carries data, not a charge-only cable. Check that switch2mouse is running (tray icon). Unplug and replug the controller. |
+| A Switch 1 Pro Controller lights up but Windows never lists it | Some of them never answer one request Windows sends to every new USB device; see [6.2](#62-a-switch-1-pro-controller-lights-up-but-never-connects). |
 | Cursor stops working while a "Do you want to allow this app to make changes" prompt is open | Expected; see [6.1](#61-permission-prompts-cannot-be-used-with-switch2mouse). Answer the prompt with a real mouse or keyboard. |
 | Cursor stops working over Task Manager or other admin windows | switch2mouse is running without administrator rights. Use `install.cmd`, then start switch2mouse from the desktop shortcut. |
 | "switch2mouse is already running" | It is already in the tray. Right-click the tray icon → Exit switch2mouse first if you want to restart it. |
@@ -346,6 +347,25 @@ desktop for these prompts, rebuild switch2mouse as a Windows "UIAccess" accessib
 your own certificate that Windows is told to trust. Each of those weakens your PC's security (fake
 prompts become easier, and anyone who obtained that certificate's key could make programs your PC
 trusts), so switch2mouse leaves this protection in place.
+
+---
+
+### 6.2 A Switch 1 Pro Controller lights up but never connects
+
+Windows sends every new USB device one extra request (the "Microsoft OS descriptor", text string `0xEE`).
+Some Switch 1 Pro Controllers never answer it: they go silent, drop off the USB port after about 4 seconds and try
+again, forever. Windows then shows no device at all, on any port, and no program can see the controller.
+
+**What to do:** tell Windows that this model has no answer, which is what Windows itself stores for most devices.
+Open a terminal **as administrator**, run this, then plug the controller in again:
+
+```
+reg add HKLM\SYSTEM\CurrentControlSet\Control\UsbFlags\057E20090210 /v osvc /t REG_BINARY /d 0000 /f
+```
+
+`057E` `2009` `0210` is the vendor, product and revision of the controller this was found on. If Windows has ever
+read your controller's ID, there is a key starting with `057E2009` under `UsbFlags`; use that name if it differs.
+To undo it, run `reg delete` with the same key and `/v osvc /f`.
 
 ---
 
@@ -385,11 +405,11 @@ trusts), so switch2mouse leaves this protection in place.
 Over USB the Switch 2 Pro Controller sends **no input at all** until it receives an initialization sequence
 on its second USB interface (which Windows already drives with its built-in WinUSB driver). switch2mouse:
 
-1. finds the controller (USB vendor `057E`, product `2069`);
+1. finds the controller (USB vendor `057E`, product `2069`; if there is none, a Switch 1 Pro Controller, product `2009`);
 2. opens its WinUSB interface, reads the stick calibration from the controller's memory, sends the
    initialization sequence, sets the player lights, and closes the interface again so other programs can
    use it;
-3. reads the controller's input reports (about 250 per second) from its HID interface. It understands
+3. reads the controller's input reports (about 250 per second; about 75 from a Switch 1 Pro Controller) from its HID interface. It understands
    both the report format it asks for (`0x09`) and the one that SDL-based programs such as the Dolphin
    emulator switch the controller to (`0x05`), and the controller stays in that format after such a
    program closes;
@@ -397,6 +417,12 @@ on its second USB interface (which Windows already drives with its built-in WinU
    presses (as mapped in `switch2mouse.ini`) with the Windows `SendInput` function.
 
 switch2mouse checks once a second whether `switch2mouse.ini` has changed, and reloads it if so.
+
+A Switch 1 Pro Controller has no second interface: the handshake, calibration, player lights and input reports
+(format `0x30`) all go through its HID interface. It has no C, GL or GR button, so actions set for those do nothing.
+If both controllers are plugged in, switch2mouse uses the Switch 2 one.
+Because it reports less often, switch2mouse keeps moving the cursor and scrolling every 4 ms in between, by the last
+stick position.
 
 If no usable input arrives for 1.5 seconds (for example after unplugging, or when another program
 switches the controller to a format switch2mouse does not know), switch2mouse starts again from step 1.
@@ -410,7 +436,7 @@ when Windows starts it at sign-in.
 ## Credits
 
 The USB initialization bytes, the calibration addresses and the input report layout come from SDL's
-`src/joystick/hidapi/SDL_hidapi_switch2.c` (zlib license, code contributed by Valve Corporation).
+`src/joystick/hidapi/SDL_hidapi_switch2.c` and `SDL_hidapi_switch.c` (zlib license, code contributed by Valve Corporation).
 
 ## License
 

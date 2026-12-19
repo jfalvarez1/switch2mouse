@@ -1,8 +1,9 @@
-/* switch2mouse: Switch 2 Pro Controller (USB) as a mouse.
+/* switch2mouse: Switch 2 Pro Controller or Switch 1 Pro Controller (USB) as a mouse.
    Default: left stick = cursor, right stick = scroll, B = left click, A = right click,
    R = middle click, left stick click = Ctrl+click, Capture = toggle mouse/controller mode.
    Settings and button mapping are read from switch2mouse.ini next to the exe.
-   USB init byte sequences and report layout follow SDL's src/joystick/hidapi/SDL_hidapi_switch2.c (zlib license). */
+   USB init byte sequences and report layouts follow SDL's src/joystick/hidapi/SDL_hidapi_switch2.c
+   and SDL_hidapi_switch.c (zlib license). */
 #define WIN32_LEAN_AND_MEAN
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
@@ -60,6 +61,18 @@
 
 #define REPORT_PRO     0x09 /* the format switch2mouse asks for */
 #define REPORT_UNIFIED 0x05 /* the format SDL-based programs (e.g. Dolphin) switch the controller to */
+
+/* Switch 1 Pro Controller: everything goes through its HID interface. */
+#define REPORT_SW1_FULL  0x30 /* buttons and sticks */
+#define REPORT_SW1_REPLY 0x21 /* answer to a command */
+#define REPORT_SW1_USB   0x81 /* answer to a USB setup command */
+#define SW1_USB_HANDSHAKE 0x02
+#define SW1_USB_FASTER    0x03
+#define SW1_USB_ONLY      0x04 /* stay on USB and send reports; this one gets no answer */
+#define SW1_SET_REPORT    0x03
+#define SW1_READ_FLASH    0x10
+#define SW1_SET_LIGHTS    0x30
+
 #define TASK_NAME    L"switch2mouse"
 
 #define WM_TRAY  (WM_APP + 1)
@@ -140,7 +153,8 @@ static const char *OVERLAY_POSITIONS[] = {
 #define NPOSITIONS ((int)(sizeof OVERLAY_POSITIONS / sizeof OVERLAY_POSITIONS[0]))
 
 static const GUID SW2_WINUSB_GUID = {0x6F13725E, 0xEF0E, 0x4FD3, {0xAE, 0x5F, 0xB2, 0xDE, 0x98, 0x9E, 0xC8, 0x25}};
-static const wchar_t *MATCH = L"vid_057e&pid_2069";
+static const wchar_t *MATCH_SW2 = L"vid_057e&pid_2069";
+static const wchar_t *MATCH_SW1 = L"vid_057e&pid_2009";
 
 static volatile LONG g_mouse_mode = 1;
 static volatile LONG g_quit = 0;
@@ -179,7 +193,15 @@ typedef struct {
     UCHAR in, out;
 } Bulk;
 
-static int find_path(const GUID *g, wchar_t *out, size_t outlen)
+/* The connected controller: model 1 = Switch 1 Pro, 2 = Switch 2 Pro. */
+typedef struct {
+    int model;
+    HANDLE h;             /* HID interface, opened for overlapped I/O */
+    USHORT inlen, outlen; /* report sizes including the ID byte */
+    UCHAR counter;        /* number of the next Switch 1 command */
+} Pad;
+
+static int find_path(const GUID *g, const wchar_t *match, wchar_t *out, size_t outlen)
 {
     HDEVINFO di = SetupDiGetClassDevsW(g, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
     SP_DEVICE_INTERFACE_DATA ifd;
@@ -201,7 +223,7 @@ static int find_path(const GUID *g, wchar_t *out, size_t outlen)
             wcsncpy(low, d->DevicePath, 511);
             low[511] = 0;
             _wcslwr(low);
-            if (wcsstr(low, MATCH)) {
+            if (wcsstr(low, match)) {
                 wcsncpy(out, d->DevicePath, outlen - 1);
                 out[outlen - 1] = 0;
                 ok = 1;
@@ -229,7 +251,7 @@ static int bulk_open(Bulk *b)
     ULONG to_out = 1000, to_in = 100;
 
     memset(b, 0, sizeof *b);
-    if (!find_path(&SW2_WINUSB_GUID, path, 512))
+    if (!find_path(&SW2_WINUSB_GUID, MATCH_SW2, path, 512))
         return 0;
     b->file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, NULL);
@@ -367,6 +389,186 @@ static int controller_init(PadCal *cal)
     }
     bulk_close(&b);
     return 1;
+}
+
+/* One HID read or write. Returns the bytes transferred, 0 on timeout, -1 on error. */
+static int hid_io(const Pad *p, int write, UCHAR *buf, DWORD len, DWORD ms)
+{
+    OVERLAPPED ov;
+    DWORD done = 0;
+    int r = -1;
+
+    memset(&ov, 0, sizeof ov);
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ov.hEvent)
+        return -1;
+    if ((write ? WriteFile(p->h, buf, len, NULL, &ov) : ReadFile(p->h, buf, len, NULL, &ov)) ||
+        GetLastError() == ERROR_IO_PENDING) {
+        if (WaitForSingleObject(ov.hEvent, ms) != WAIT_OBJECT_0)
+            CancelIoEx(p->h, &ov);
+        if (GetOverlappedResult(p->h, &ov, &done, TRUE))
+            r = (int)done;
+        else if (GetLastError() == ERROR_OPERATION_ABORTED)
+            r = 0;
+    }
+    CloseHandle(ov.hEvent);
+    return r;
+}
+
+/* Command packet: ID, counter, 8 bytes that keep the rumble motors still, command, arguments. */
+static void switch1_command(UCHAR *out, size_t len, UCHAR counter, UCHAR cmd, const UCHAR *arg, size_t arglen)
+{
+    static const UCHAR still[8] = {0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40};
+    memset(out, 0, len);
+    out[0] = 0x01;
+    out[1] = counter & 0x0F;
+    memcpy(out + 2, still, sizeof still);
+    out[10] = cmd;
+    memcpy(out + 11, arg, arglen);
+}
+
+/* A memory read is answered with its address (4 bytes) and size (1 byte), then the data from byte 20 on. */
+static int switch1_is_reply(const UCHAR *in, int got, UCHAR cmd, const UCHAR *arg)
+{
+    if (got < 20 || in[0] != REPORT_SW1_REPLY || !(in[13] & 0x80) || in[14] != cmd)
+        return 0;
+    return cmd != SW1_READ_FLASH || (!memcmp(in + 15, arg, 5) && got >= 20 + arg[4]);
+}
+
+#define SW1_MAX_REPORT 256
+#define SW1_TRIES      3
+#define SW1_REPLY_MS   100
+
+static int switch1_ask(Pad *p, UCHAR cmd, const UCHAR *arg, size_t arglen, UCHAR in[SW1_MAX_REPORT])
+{
+    UCHAR out[SW1_MAX_REPORT];
+    for (int i = 0; i < SW1_TRIES; i++) {
+        DWORD start;
+        switch1_command(out, p->outlen, p->counter++, cmd, arg, arglen);
+        if (hid_io(p, 1, out, p->outlen, 200) <= 0)
+            continue;
+        start = GetTickCount();
+        do {
+            int got = hid_io(p, 0, in, p->inlen, SW1_REPLY_MS);
+            if (got < 0)
+                return 0;
+            if (switch1_is_reply(in, got, cmd, arg))
+                return 1;
+        } while (GetTickCount() - start < SW1_REPLY_MS);
+    }
+    return 0;
+}
+
+static int switch1_usb(Pad *p, UCHAR cmd, int wait_reply)
+{
+    UCHAR out[SW1_MAX_REPORT], in[SW1_MAX_REPORT];
+    for (int i = 0; i < SW1_TRIES; i++) {
+        DWORD start;
+        memset(out, 0, sizeof out);
+        out[0] = 0x80;
+        out[1] = cmd;
+        if (hid_io(p, 1, out, p->outlen, 200) <= 0)
+            continue;
+        if (!wait_reply)
+            return 1;
+        start = GetTickCount();
+        do {
+            int got = hid_io(p, 0, in, p->inlen, SW1_REPLY_MS);
+            if (got < 0)
+                return 0;
+            if (got >= 2 && in[0] == REPORT_SW1_USB && in[1] == cmd)
+                return 1;
+        } while (GetTickCount() - start < SW1_REPLY_MS);
+    }
+    return 0;
+}
+
+static int switch1_read_flash(Pad *p, ULONG addr, UCHAR *out, UCHAR len)
+{
+    UCHAR arg[5] = {(UCHAR)addr, (UCHAR)(addr >> 8), (UCHAR)(addr >> 16), (UCHAR)(addr >> 24), len};
+    UCHAR in[SW1_MAX_REPORT];
+    if (!switch1_ask(p, SW1_READ_FLASH, arg, sizeof arg, in))
+        return 0;
+    memcpy(out, in + 20, len);
+    return 1;
+}
+
+/* Unset memory reads as 0xFFF; SDL then uses 2048 for the center and 70 percent of the center for the travel. */
+static void switch1_fill_cal(StickCal *c)
+{
+    if (c->neutral_x == 0xFFF)
+        c->neutral_x = 2048;
+    if (c->neutral_y == 0xFFF)
+        c->neutral_y = 2048;
+    if (c->max_x == 0xFFF)
+        c->max_x = c->neutral_x * 7 / 10;
+    if (c->max_y == 0xFFF)
+        c->max_y = c->neutral_y * 7 / 10;
+    if (c->min_x == 0xFFF)
+        c->min_x = c->neutral_x * 7 / 10;
+    if (c->min_y == 0xFFF)
+        c->min_y = c->neutral_y * 7 / 10;
+}
+
+/* factory: 9 bytes left, 9 bytes right. user: the same, each after the mark B2 A1 if it was ever set.
+   Either may be NULL. Left is stored as max, center, min; right as center, min, max. */
+static void switch1_parse_cal(PadCal *cal, const UCHAR *factory, const UCHAR *user)
+{
+    UCHAR l[9], r[9], d[9];
+
+    memset(l, 0xFF, sizeof l);
+    memset(r, 0xFF, sizeof r);
+    if (factory) {
+        memcpy(l, factory, 9);
+        memcpy(r, factory + 9, 9);
+    }
+    if (user && user[0] == 0xB2 && user[1] == 0xA1)
+        memcpy(l, user + 2, 9);
+    if (user && user[11] == 0xB2 && user[12] == 0xA1)
+        memcpy(r, user + 13, 9);
+    /* parse_cal wants center, max, min */
+    memcpy(d, l + 3, 3);
+    memcpy(d + 3, l, 3);
+    memcpy(d + 6, l + 6, 3);
+    parse_cal(&cal->left, d);
+    memcpy(d, r, 3);
+    memcpy(d + 3, r + 6, 3);
+    memcpy(d + 6, r + 3, 3);
+    parse_cal(&cal->right, d);
+    switch1_fill_cal(&cal->left);
+    switch1_fill_cal(&cal->right);
+}
+
+static int switch1_init(Pad *p, PadCal *cal)
+{
+    static const UCHAR full = REPORT_SW1_FULL;
+    UCHAR factory[18], user[22], in[SW1_MAX_REPORT];
+    int have_factory, have_user;
+
+    if (p->inlen > SW1_MAX_REPORT || p->outlen > SW1_MAX_REPORT || p->outlen < 16)
+        return 0;
+    if (!switch1_usb(p, SW1_USB_HANDSHAKE, 1))
+        return 0;
+    switch1_usb(p, SW1_USB_FASTER, 1);
+    switch1_usb(p, SW1_USB_HANDSHAKE, 1);
+    switch1_usb(p, SW1_USB_ONLY, 0);
+    have_user = switch1_read_flash(p, 0x8010, user, sizeof user);
+    have_factory = switch1_read_flash(p, 0x603D, factory, sizeof factory);
+    switch1_parse_cal(cal, have_factory ? factory : NULL, have_user ? user : NULL);
+    switch1_ask(p, SW1_SET_REPORT, &full, 1, in);
+    return switch1_usb(p, SW1_USB_ONLY, 0);
+}
+
+/* Player lights: the four lowest bits of pattern, on both controllers. */
+static int pad_led(Pad *p, UCHAR pattern)
+{
+    UCHAR out[SW1_MAX_REPORT];
+    if (p->model == 2)
+        return set_led(pattern);
+    if (p->outlen > sizeof out || p->outlen < 16)
+        return 0;
+    switch1_command(out, p->outlen, p->counter++, SW1_SET_LIGHTS, &pattern, 1);
+    return hid_io(p, 1, out, p->outlen, 200) > 0;
 }
 
 static double axis(int raw, int neutral, int span_pos, int span_neg)
@@ -827,6 +1029,7 @@ typedef struct {
     Action held_action[NBUTTONS];
     double frac_x, frac_y, wheel_x, wheel_y;
     LARGE_INTEGER last;
+    int moving; /* a stick is moving the cursor or scrolling */
 } PadState;
 
 static void release_all(PadState *s)
@@ -865,6 +1068,20 @@ static void unified_to_pro(const UCHAR *u, UCHAR *p)
     memcpy(p + 6, u + 11, 6);
 }
 
+/* Rewrites a Switch 1 full (0x30) report into the 0x09 layout. Its buttons are the same bits as in the
+   unified report, two bytes earlier; C, GL and GR do not exist, and the bits in their place mean other things. */
+static void switch1_to_pro(const UCHAR *r, UCHAR *p)
+{
+    memset(p, 0, 12);
+    p[0] = REPORT_PRO;
+    for (size_t i = 0; i < sizeof UNIFIED_BUTTONS / sizeof UNIFIED_BUTTONS[0]; i++) {
+        int btn = UNIFIED_BUTTONS[i].btn;
+        if (btn != BTN_C && btn != BTN_GL && btn != BTN_GR && (r[UNIFIED_BUTTONS[i].byte - 2] & UNIFIED_BUTTONS[i].bit))
+            p[btn >> 8] |= (UCHAR)(btn & 0xFF);
+    }
+    memcpy(p + 6, r + 6, 6);
+}
+
 /* Stick 0 = left (report bytes 6-8), 1 = right (bytes 9-11). */
 static double read_stick_pos(const UCHAR *d, const PadCal *cal, int which, double *x, double *y)
 {
@@ -878,11 +1095,98 @@ static int stick_click_held(const UCHAR *d, const Settings *c, int which)
     return (a->mouse || a->nkeys) && pressed(d, BUTTONS[i].code);
 }
 
-static void handle_report(PadState *s, const UCHAR *d, const PadCal *cal, double freq)
+/* Moves the cursor and scrolls by the time passed since the last call, with the sticks as in report d. */
+static void move_pointer(PadState *s, const UCHAR *d, const PadCal *cal, double freq)
 {
     const Settings *c = &w_cfg;
     LARGE_INTEGER now;
     double dt, x, y, mag;
+
+    QueryPerformanceCounter(&now);
+    dt = s->last.QuadPart ? (now.QuadPart - s->last.QuadPart) / freq : 0;
+    s->last = now;
+    if (dt > 0.05)
+        dt = 0.05;
+
+    s->moving = 0;
+    if (!g_mouse_mode)
+        return;
+
+    if (c->cursor_stick >= 0 && !stick_click_held(d, c, c->cursor_stick)) {
+        mag = read_stick_pos(d, cal, c->cursor_stick, &x, &y);
+        if (mag > c->deadzone) {
+            double k = c->speed * shape(mag, c) * dt / mag;
+            int ix, iy;
+            s->moving = 1;
+            s->frac_x += x * k;
+            s->frac_y -= y * k;
+            ix = (int)s->frac_x;
+            iy = (int)s->frac_y;
+            s->frac_x -= ix;
+            s->frac_y -= iy;
+            if (ix || iy)
+                send_move(ix, iy);
+        } else {
+            s->frac_x = s->frac_y = 0;
+        }
+    }
+
+    if (c->scroll_stick >= 0 && !stick_click_held(d, c, c->scroll_stick)) {
+        mag = read_stick_pos(d, cal, c->scroll_stick, &x, &y);
+        if (mag > c->deadzone) {
+            double k = c->scroll_speed * shape(mag, c) * dt / mag;
+            s->moving = 1;
+            s->wheel_x += x * k;
+            s->wheel_y += y * k;
+        } else {
+            s->wheel_x = s->wheel_y = 0;
+        }
+        if (fabs(s->wheel_y) >= c->scroll_step) {
+            int n = (int)s->wheel_y;
+            send_wheel(MOUSEEVENTF_WHEEL, n);
+            s->wheel_y -= n;
+        }
+        if (fabs(s->wheel_x) >= c->scroll_step) {
+            int n = (int)s->wheel_x;
+            send_wheel(MOUSEEVENTF_HWHEEL, n);
+            s->wheel_x -= n;
+        }
+    }
+}
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+#define TICK_MS  4  /* time between two steps of the cursor, as with the Switch 2 controller's reports */
+#define STALE_MS 50 /* stop gliding when no report has come for this long */
+
+/* A timer that keeps to a few milliseconds without speeding up the clock of the whole PC. */
+static HANDLE tick_timer(void)
+{
+    return CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+}
+
+/* Waits up to 200 ms for a report; returns 1 when it is there. With a timer, and a stick held as in the last
+   report, the cursor and the scrolling keep going in small steps meanwhile. */
+static int wait_report(HANDLE ready, HANDLE timer, PadState *s, const UCHAR *last, const PadCal *cal,
+                       double freq, DWORD last_report)
+{
+    HANDLE h[2] = {ready, timer};
+    LARGE_INTEGER due;
+
+    due.QuadPart = -10000LL * TICK_MS;
+    while (timer && s->moving && GetTickCount() - last_report < STALE_MS &&
+           SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
+        if (WaitForMultipleObjects(2, h, FALSE, 200) != WAIT_OBJECT_0 + 1)
+            break;
+        move_pointer(s, last, cal, freq);
+    }
+    return WaitForSingleObject(ready, 200) == WAIT_OBJECT_0;
+}
+
+static void handle_report(PadState *s, const UCHAR *d, const PadCal *cal, double freq)
+{
+    const Settings *c = &w_cfg;
 
     for (int i = 0; i < NBUTTONS; i++) {
         int down = pressed(d, BUTTONS[i].code);
@@ -901,54 +1205,7 @@ static void handle_report(PadState *s, const UCHAR *d, const PadCal *cal, double
         }
         s->down[i] = down;
     }
-
-    QueryPerformanceCounter(&now);
-    dt = s->last.QuadPart ? (now.QuadPart - s->last.QuadPart) / freq : 0;
-    s->last = now;
-    if (dt > 0.05)
-        dt = 0.05;
-
-    if (!g_mouse_mode)
-        return;
-
-    if (c->cursor_stick >= 0 && !stick_click_held(d, c, c->cursor_stick)) {
-        mag = read_stick_pos(d, cal, c->cursor_stick, &x, &y);
-        if (mag > c->deadzone) {
-            double k = c->speed * shape(mag, c) * dt / mag;
-            int ix, iy;
-            s->frac_x += x * k;
-            s->frac_y -= y * k;
-            ix = (int)s->frac_x;
-            iy = (int)s->frac_y;
-            s->frac_x -= ix;
-            s->frac_y -= iy;
-            if (ix || iy)
-                send_move(ix, iy);
-        } else {
-            s->frac_x = s->frac_y = 0;
-        }
-    }
-
-    if (c->scroll_stick >= 0 && !stick_click_held(d, c, c->scroll_stick)) {
-        mag = read_stick_pos(d, cal, c->scroll_stick, &x, &y);
-        if (mag > c->deadzone) {
-            double k = c->scroll_speed * shape(mag, c) * dt / mag;
-            s->wheel_x += x * k;
-            s->wheel_y += y * k;
-        } else {
-            s->wheel_x = s->wheel_y = 0;
-        }
-        if (fabs(s->wheel_y) >= c->scroll_step) {
-            int n = (int)s->wheel_y;
-            send_wheel(MOUSEEVENTF_WHEEL, n);
-            s->wheel_y -= n;
-        }
-        if (fabs(s->wheel_x) >= c->scroll_step) {
-            int n = (int)s->wheel_x;
-            send_wheel(MOUSEEVENTF_HWHEEL, n);
-            s->wheel_x -= n;
-        }
-    }
+    move_pointer(s, d, cal, freq);
 }
 
 /* Two 50 ms notes as an in-memory WAV: rising for mouse mode, falling for controller mode. */
@@ -996,9 +1253,13 @@ static void play_mode_sound(LONG mode)
 
 static LONG w_sounded_mode = -1; /* last mode a sound was played for; -1 = none yet */
 
-static void read_reports(HANDLE h, USHORT inlen, const PadCal *cal)
+static void read_reports(Pad *p, const PadCal *cal)
 {
+    HANDLE h = p->h;
+    USHORT inlen = p->inlen;
     UCHAR *buf = calloc(1, inlen < 64 ? 64 : inlen);
+    UCHAR last[12] = {0}; /* the Switch 1 controller's latest report, in the 0x09 layout */
+    HANDLE timer = p->model == 1 ? tick_timer() : NULL; /* the Switch 2 one reports often enough by itself */
     OVERLAPPED ov;
     PadState s;
     LARGE_INTEGER f;
@@ -1007,8 +1268,11 @@ static void read_reports(HANDLE h, USHORT inlen, const PadCal *cal)
     int led_ok = 1;
     DWORD led_try = 0;
 
-    if (!buf)
+    if (!buf) {
+        if (timer)
+            CloseHandle(timer);
         return;
+    }
     memset(&ov, 0, sizeof ov);
     memset(&s, 0, sizeof s);
     QueryPerformanceFrequency(&f);
@@ -1027,20 +1291,20 @@ static void read_reports(HANDLE h, USHORT inlen, const PadCal *cal)
             if (toggled && w_cfg.toggle_sound)
                 play_mode_sound(mode);
             w_sounded_mode = mode;
-            led_ok = set_led(mode ? w_cfg.led_mouse : w_cfg.led_controller);
+            led_ok = pad_led(p, mode ? w_cfg.led_mouse : w_cfg.led_controller);
             led_try = GetTickCount();
             PostMessageW(g_wnd, WM_MODE, (WPARAM)toggled, 0);
             shown_mode = mode;
         } else if (!led_ok && GetTickCount() - led_try > 1000) {
             /* another program (e.g. Dolphin) holds the controller's USB channel; retry until it lets go */
-            led_ok = set_led(mode ? w_cfg.led_mouse : w_cfg.led_controller);
+            led_ok = pad_led(p, mode ? w_cfg.led_mouse : w_cfg.led_controller);
             led_try = GetTickCount();
         }
 
         ResetEvent(ov.hEvent);
         if (!ReadFile(h, buf, inlen, NULL, &ov) && GetLastError() != ERROR_IO_PENDING)
             break;
-        if (WaitForSingleObject(ov.hEvent, 200) != WAIT_OBJECT_0) {
+        if (!wait_report(ov.hEvent, timer, &s, last, cal, (double)f.QuadPart, last_report)) {
             CancelIo(h);
             GetOverlappedResult(h, &ov, &got, TRUE);
             if (GetTickCount() - last_report > 1500)
@@ -1057,6 +1321,10 @@ static void read_reports(HANDLE h, USHORT inlen, const PadCal *cal)
             last_report = GetTickCount();
             unified_to_pro(buf, pro);
             handle_report(&s, pro, cal, (double)f.QuadPart);
+        } else if (got >= 12 && buf[0] == REPORT_SW1_FULL) {
+            last_report = GetTickCount();
+            switch1_to_pro(buf, last);
+            handle_report(&s, last, cal, (double)f.QuadPart);
         } else if (GetTickCount() - last_report > 1500) {
             break; /* reports in a format switch2mouse does not know: wake the controller up again */
         } else {
@@ -1072,6 +1340,10 @@ static void read_reports(HANDLE h, USHORT inlen, const PadCal *cal)
         PostMessageW(g_wnd, WM_MODE, 0, 0);
     }
     release_all(&s);
+    if (g_quit)
+        pad_led(p, w_cfg.led_controller);
+    if (timer)
+        CloseHandle(timer);
     CloseHandle(ov.hEvent);
     free(buf);
 }
@@ -1084,32 +1356,41 @@ static DWORD WINAPI worker(LPVOID arg)
         PadCal cal = {{2048, 2048, 1600, 1600, 1600, 1600}, {2048, 2048, 1600, 1600, 1600, 1600}};
         wchar_t path[512];
         GUID hidguid;
-        HANDLE h;
+        Pad p;
         PHIDP_PREPARSED_DATA pp;
         HIDP_CAPS caps;
 
+        memset(&p, 0, sizeof p);
         HidD_GetHidGuid(&hidguid);
-        if (!find_path(&hidguid, path, 512)) {
+        if (find_path(&hidguid, MATCH_SW2, path, 512)) {
+            p.model = 2;
+            controller_init(&cal);
+        } else if (find_path(&hidguid, MATCH_SW1, path, 512)) {
+            p.model = 1;
+        } else {
             Sleep(1000);
             continue;
         }
-        controller_init(&cal);
-        h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                        NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
-        if (h == INVALID_HANDLE_VALUE) {
+        p.h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                          NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+        if (p.h == INVALID_HANDLE_VALUE) {
             Sleep(1000);
             continue;
         }
-        if (HidD_GetPreparsedData(h, &pp)) {
-            if (HidP_GetCaps(pp, &caps) == HIDP_STATUS_SUCCESS)
-                read_reports(h, caps.InputReportByteLength, &cal);
+        if (HidD_GetPreparsedData(p.h, &pp)) {
+            if (HidP_GetCaps(pp, &caps) == HIDP_STATUS_SUCCESS) {
+                p.inlen = caps.InputReportByteLength;
+                p.outlen = caps.OutputReportByteLength;
+                if (p.model == 1)
+                    switch1_init(&p, &cal);
+                read_reports(&p, &cal);
+            }
             HidD_FreePreparsedData(pp);
         }
-        CloseHandle(h);
+        CloseHandle(p.h);
         if (!g_quit)
             Sleep(500);
     }
-    set_led(w_cfg.led_controller);
     return 0;
 }
 

@@ -1,5 +1,29 @@
 /* Tests for switch2mouse.ini parsing, controller report decoding and the Start at sign-in entry.
    Build and run with tests\run.cmd. */
+#define WIN32_LEAN_AND_MEAN
+#define _WIN32_WINNT 0x0A00
+#define UNICODE
+#define _UNICODE
+#include <windows.h>
+
+/* The tests never touch the real mouse: movement and wheel turns are added up here instead. */
+static struct { int moves, dx, dy, wheel, other; DWORD last; } sent;
+static UINT record_input(UINT n, INPUT *in, int size)
+{
+    (void)size;
+    if (in->type != INPUT_MOUSE || (in->mi.dwFlags & ~(DWORD)(MOUSEEVENTF_MOVE | MOUSEEVENTF_WHEEL))) {
+        sent.other++;
+    } else if (in->mi.dwFlags & MOUSEEVENTF_WHEEL) {
+        sent.wheel += (int)in->mi.mouseData;
+    } else {
+        sent.moves++;
+        sent.dx += in->mi.dx;
+        sent.dy += in->mi.dy;
+        sent.last = GetTickCount();
+    }
+    return n;
+}
+#define SendInput record_input
 #define wWinMain switch2mouse_wWinMain_unused
 #include "../switch2mouse.c"
 
@@ -219,6 +243,313 @@ static void test_unified_report(void)
     }
 }
 
+/* Switch 1 Pro full report (0x30): byte/bit per SDL's HandleFullControllerState, written out here
+   independently of the table in switch2mouse.c. */
+static void test_switch1_report(void)
+{
+    static const struct { const char *name; UCHAR byte, bit; } want[] = {
+        {"Y", 3, 0x01}, {"X", 3, 0x02}, {"B", 3, 0x04}, {"A", 3, 0x08}, {"R", 3, 0x40}, {"ZR", 3, 0x80},
+        {"MINUS", 4, 0x01}, {"PLUS", 4, 0x02}, {"RSTICK", 4, 0x04}, {"LSTICK", 4, 0x08},
+        {"HOME", 4, 0x10}, {"CAPTURE", 4, 0x20},
+        {"DOWN", 5, 0x01}, {"UP", 5, 0x02}, {"RIGHT", 5, 0x04}, {"LEFT", 5, 0x08}, {"L", 5, 0x40}, {"ZL", 5, 0x80},
+    };
+    const int n = (int)(sizeof want / sizeof want[0]);
+    UCHAR r[64], p[12];
+
+    CHECK(n == NBUTTONS - 3); /* every button except C, GL and GR, which this controller does not have */
+    for (int i = 0; i < n; i++) {
+        memset(r, 0, sizeof r);
+        r[0] = REPORT_SW1_FULL;
+        r[want[i].byte] = want[i].bit;
+        switch1_to_pro(r, p);
+        CHECK(p[0] == REPORT_PRO);
+        for (int b = 0; b < NBUTTONS; b++)
+            CHECK(pressed(p, BUTTONS[b].code) == !strcmp(BUTTONS[b].name, want[i].name));
+    }
+
+    /* the counter, battery, stick and unused bits must never look like a button */
+    memset(r, 0xFF, sizeof r);
+    r[0] = REPORT_SW1_FULL;
+    r[3] = 0x30;
+    r[4] = 0xC0;
+    r[5] = 0x30;
+    for (int k = 0; k < 6; k++)
+        r[6 + k] = (UCHAR)(0xA0 + k);
+    switch1_to_pro(r, p);
+    for (int b = 0; b < NBUTTONS; b++)
+        CHECK(!pressed(p, BUTTONS[b].code));
+    CHECK(memcmp(p + 6, r + 6, 6) == 0);
+}
+
+/* Packs two 12-bit numbers the way the controller stores them. */
+static void pack12(UCHAR *d, int x, int y)
+{
+    d[0] = (UCHAR)x;
+    d[1] = (UCHAR)((x >> 8) | ((y & 0x0F) << 4));
+    d[2] = (UCHAR)(y >> 4);
+}
+
+static void test_switch1_calibration(void)
+{
+    UCHAR factory[18], user[22];
+    PadCal c;
+    double x, y;
+    UCHAR pos[3];
+
+    /* left: max, center, min. right: center, min, max. */
+    pack12(factory + 0, 1501, 1502);
+    pack12(factory + 3, 2101, 2102);
+    pack12(factory + 6, 1601, 1602);
+    pack12(factory + 9, 2201, 2202);
+    pack12(factory + 12, 1701, 1702);
+    pack12(factory + 15, 1801, 1802);
+    memset(user, 0xFF, sizeof user);
+
+    switch1_parse_cal(&c, factory, user);
+    CHECK(c.left.max_x == 1501 && c.left.max_y == 1502);
+    CHECK(c.left.neutral_x == 2101 && c.left.neutral_y == 2102);
+    CHECK(c.left.min_x == 1601 && c.left.min_y == 1602);
+    CHECK(c.right.neutral_x == 2201 && c.right.neutral_y == 2202);
+    CHECK(c.right.min_x == 1701 && c.right.min_y == 1702);
+    CHECK(c.right.max_x == 1801 && c.right.max_y == 1802);
+
+    /* the calibrated ends read as exactly full tilt, the center as zero */
+    pack12(pos, 2101 + 1501, 2102 - 1602);
+    stick(pos, &c.left, &x, &y);
+    CHECK(x == 1 && y == -1);
+    pack12(pos, 2201, 2202);
+    CHECK(stick(pos, &c.right, &x, &y) == 0);
+
+    /* a user calibration (marked B2 A1) replaces the factory one, for that stick only */
+    user[11] = 0xB2;
+    user[12] = 0xA1;
+    pack12(user + 13, 2001, 2002);
+    pack12(user + 16, 1401, 1402);
+    pack12(user + 19, 1301, 1302);
+    switch1_parse_cal(&c, factory, user);
+    CHECK(c.left.neutral_x == 2101);
+    CHECK(c.right.neutral_x == 2001 && c.right.min_y == 1402 && c.right.max_x == 1301);
+
+    /* nothing readable: usable defaults, not zeros */
+    switch1_parse_cal(&c, NULL, NULL);
+    CHECK(c.left.neutral_x == 2048 && c.right.neutral_y == 2048);
+    CHECK(c.left.max_x == 1433 && c.left.min_y == 1433 && c.right.max_y == 1433);
+    memset(factory, 0xFF, sizeof factory);
+    switch1_parse_cal(&c, factory, user);
+    CHECK(c.left.neutral_x == 2048 && c.left.max_y == 1433 && c.right.neutral_x == 2001);
+}
+
+static void test_switch1_packets(void)
+{
+    static const UCHAR lights[] = {0x01, 0x05, 0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40, 0x30, 0x0F};
+    static const UCHAR addr[] = {0x3D, 0x60, 0x00, 0x00, 0x12};
+    UCHAR out[64], arg = 0x0F, in[64] = {0};
+
+    memset(out, 0xEE, sizeof out);
+    switch1_command(out, sizeof out, 0x15, SW1_SET_LIGHTS, &arg, 1); /* the counter is 4 bits */
+    CHECK(memcmp(out, lights, sizeof lights) == 0);
+    for (size_t i = sizeof lights; i < sizeof out; i++)
+        CHECK(out[i] == 0);
+
+    /* the reply must be for the same command, acknowledged, and for a read: the same address and size */
+    in[0] = REPORT_SW1_REPLY;
+    in[13] = 0x90;
+    in[14] = SW1_READ_FLASH;
+    memcpy(in + 15, addr, sizeof addr);
+    CHECK(switch1_is_reply(in, sizeof in, SW1_READ_FLASH, addr));
+    CHECK(!switch1_is_reply(in, sizeof in, SW1_SET_LIGHTS, &arg));
+    CHECK(!switch1_is_reply(in, 20, SW1_READ_FLASH, addr));
+    in[15] = 0x10;
+    CHECK(!switch1_is_reply(in, sizeof in, SW1_READ_FLASH, addr));
+    in[15] = 0x3D;
+    in[13] = 0x00;
+    CHECK(!switch1_is_reply(in, sizeof in, SW1_READ_FLASH, addr));
+    in[13] = 0x80;
+    in[14] = SW1_SET_LIGHTS;
+    CHECK(switch1_is_reply(in, sizeof in, SW1_SET_LIGHTS, &arg));
+    in[0] = REPORT_SW1_FULL;
+    CHECK(!switch1_is_reply(in, sizeof in, SW1_SET_LIGHTS, &arg));
+}
+
+/* A pretend Switch 1 Pro Controller on the other end of a pipe. It answers nothing but USB setup until the
+   handshake, loses the first memory read, and mixes input reports in between its answers. */
+typedef struct {
+    HANDLE pipe;
+    int silent, handshaken, usb_only, reads, lights;
+    UCHAR report_mode, seq[64];
+    int nseq;
+} FakePad;
+
+static void fake_send(FakePad *f, const UCHAR out[64])
+{
+    DWORD n;
+    WriteFile(f->pipe, out, 64, &n, NULL);
+}
+
+static DWORD WINAPI fake_pad(LPVOID arg)
+{
+    FakePad *f = arg;
+    UCHAR in[64], out[64];
+    DWORD n;
+
+    ConnectNamedPipe(f->pipe, NULL);
+    while (ReadFile(f->pipe, in, sizeof in, &n, NULL) && n == sizeof in) {
+        UCHAR cmd = in[0] == 0x80 ? in[1] : in[10];
+        if (f->nseq < (int)sizeof f->seq)
+            f->seq[f->nseq++] = in[0] == 0x80 ? (UCHAR)(0x80 | cmd) : cmd;
+        if (f->silent)
+            continue;
+        memset(out, 0, sizeof out);
+        if (in[0] == 0x80) {
+            f->handshaken |= cmd == 0x02;
+            f->usb_only |= cmd == 0x04;
+            out[0] = 0x81;
+            out[1] = cmd;
+            if (cmd != 0x04)
+                fake_send(f, out);
+            continue;
+        }
+        if (in[0] != 0x01 || !f->handshaken)
+            continue;
+        out[0] = 0x30;
+        fake_send(f, out);
+        out[0] = 0x21;
+        out[13] = 0x80;
+        out[14] = cmd;
+        if (cmd == 0x10) {
+            if (f->reads++ == 0)
+                continue;
+            memcpy(out + 15, in + 11, 5);
+            memset(out + 20, 0xFF, in[15]);
+            if (in[11] == 0x3D && in[12] == 0x60)
+                for (int i = 0; i < 6; i++) {
+                    out[20 + 3 * i] = 0x00;
+                    out[21 + 3 * i] = 0x06;
+                    out[22 + 3 * i] = 0x60;
+                } /* every number is 0x600 = 1536 */
+        } else if (cmd == 0x03) {
+            f->report_mode = in[11];
+        } else if (cmd == 0x30) {
+            f->lights = in[11];
+        }
+        fake_send(f, out);
+    }
+    return 0;
+}
+
+static void run_fake_pad(FakePad *f, int silent, int *init_ok, PadCal *cal)
+{
+    wchar_t name[64];
+    DWORD mode = PIPE_READMODE_MESSAGE;
+    HANDLE t;
+    Pad p = {1, NULL, 64, 64, 0};
+
+    memset(f, 0, sizeof *f);
+    f->silent = silent;
+    _snwprintf(name, 64, L"\\\\.\\pipe\\switch2mouse-test-%lu", GetCurrentProcessId());
+    f->pipe = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                               1, 8192, 8192, 0, NULL);
+    t = CreateThread(NULL, 0, fake_pad, f, 0, NULL);
+    p.h = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    CHECK(f->pipe != INVALID_HANDLE_VALUE && p.h != INVALID_HANDLE_VALUE);
+    SetNamedPipeHandleState(p.h, &mode, NULL, NULL);
+    *init_ok = switch1_init(&p, cal);
+    if (*init_ok)
+        CHECK(pad_led(&p, 0x0F));
+    CloseHandle(p.h);
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
+    CloseHandle(t);
+    CloseHandle(f->pipe);
+}
+
+static void test_switch1_startup(void)
+{
+    /* handshake, faster, handshake, USB only; user calibration (sent again after the lost one), factory
+       calibration; full reports; USB only; lights */
+    static const UCHAR want[] = {0x82, 0x83, 0x82, 0x84, 0x10, 0x10, 0x10, 0x03, 0x84, 0x30};
+    FakePad f;
+    PadCal cal = {{0}, {0}};
+    DWORD start;
+    int ok;
+
+    run_fake_pad(&f, 0, &ok, &cal);
+    CHECK(ok && f.usb_only && f.report_mode == 0x30 && f.lights == 0x0F);
+    CHECK(f.nseq == (int)sizeof want && !memcmp(f.seq, want, sizeof want));
+    CHECK(cal.left.neutral_x == 1536 && cal.left.max_y == 1536 && cal.right.min_x == 1536);
+
+    /* a controller that never answers: give up quickly and leave the calibration alone */
+    cal.left.neutral_x = 77;
+    start = GetTickCount();
+    run_fake_pad(&f, 1, &ok, &cal);
+    CHECK(!ok && cal.left.neutral_x == 77 && GetTickCount() - start < 1000);
+}
+
+/* Between two reports of a slow controller the cursor keeps gliding, and stops when the reports do. */
+static void test_smooth_motion(void)
+{
+    static const PadCal cal = {{2048, 2048, 1600, 1600, 1600, 1600}, {2048, 2048, 1600, 1600, 1600, 1600}};
+    UCHAR center[12] = {REPORT_PRO}, right[12] = {REPORT_PRO}, scroll[12] = {REPORT_PRO};
+    HANDLE ready = CreateEventW(NULL, TRUE, FALSE, NULL), timer = tick_timer();
+    LARGE_INTEGER f;
+    double freq;
+    PadState s;
+    DWORD start;
+
+    QueryPerformanceFrequency(&f);
+    freq = (double)f.QuadPart;
+    settings_defaults(&w_cfg);
+    pack12(center + 6, 2048, 2048);
+    pack12(center + 9, 2048, 2048);
+    memcpy(right, center, sizeof right);
+    pack12(right + 6, 2048 + 1600, 2048);
+    memcpy(scroll, center, sizeof scroll);
+    pack12(scroll + 9, 2048, 2048 + 1600);
+    CHECK(ready && timer);
+
+    /* stick held right, next report never comes: many small steps at the set speed, then a stop */
+    memset(&s, 0, sizeof s);
+    memset(&sent, 0, sizeof sent);
+    handle_report(&s, right, &cal, freq);
+    CHECK(s.moving && sent.moves == 0);
+    start = GetTickCount();
+    CHECK(!wait_report(ready, timer, &s, right, &cal, freq, start));
+    CHECK(sent.moves >= 6);
+    CHECK(sent.dx >= DEF_SPEED * 0.03 && sent.dx <= DEF_SPEED * 0.10 && sent.dy == 0);
+    CHECK(sent.last - start <= 100 && sent.wheel == 0 && sent.other == 0);
+
+    /* the report is there: take it at once */
+    SetEvent(ready);
+    memset(&sent, 0, sizeof sent);
+    CHECK(wait_report(ready, timer, &s, right, &cal, freq, GetTickCount()) && sent.moves == 0);
+    ResetEvent(ready);
+
+    /* scrolling glides too */
+    memset(&s, 0, sizeof s);
+    memset(&sent, 0, sizeof sent);
+    handle_report(&s, scroll, &cal, freq);
+    wait_report(ready, timer, &s, scroll, &cal, freq, GetTickCount());
+    CHECK(sent.wheel >= DEF_SCROLL_STEP && sent.moves == 0);
+
+    /* nothing in between with the sticks at rest, without a timer (Switch 2), or in controller mode */
+    memset(&sent, 0, sizeof sent);
+    handle_report(&s, center, &cal, freq);
+    CHECK(!s.moving);
+    wait_report(ready, timer, &s, center, &cal, freq, GetTickCount());
+    CHECK(sent.moves == 0 && sent.wheel == 0);
+    memset(&s, 0, sizeof s);
+    handle_report(&s, right, &cal, freq);
+    wait_report(ready, NULL, &s, right, &cal, freq, GetTickCount());
+    CHECK(sent.moves == 0);
+    memset(&s, 0, sizeof s);
+    handle_report(&s, right, &cal, freq);
+    g_mouse_mode = 0;
+    wait_report(ready, timer, &s, right, &cal, freq, GetTickCount());
+    CHECK(sent.moves == 0 && !s.moving);
+    g_mouse_mode = 1;
+    CloseHandle(ready);
+    CloseHandle(timer);
+}
+
 /* Start at sign-in, pointed at a throwaway key under HKCU\Software\switch2mouse-test, never at the real
    Run key. The key is deleted again afterwards. */
 static void test_autostart(void)
@@ -276,6 +607,11 @@ int main(int argc, char **argv)
     test_encodings();
     test_overlay_and_sound();
     test_unified_report();
+    test_switch1_report();
+    test_switch1_calibration();
+    test_switch1_packets();
+    test_switch1_startup();
+    test_smooth_motion();
     test_autostart();
     printf(fails ? "%d check(s) FAILED\n" : "all checks passed\n", fails);
     return fails != 0;
