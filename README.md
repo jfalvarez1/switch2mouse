@@ -77,8 +77,8 @@ Double-click **`build.cmd`** in the switch2mouse folder. It creates `switch2mous
 If MSYS2 is not in `C:\msys64`, open `build.cmd` in Notepad and change the `set PATH=` line.
 
 Optional: `tests\run.cmd` builds and runs the tests: the `switch2mouse.ini` reader, the Start at sign-in
-entry, and the Switch 1 Pro Controller's startup, reports and cursor movement. They need no controller and
-never move your real cursor.
+entry, the full-screen game check, and the Switch 1 Pro Controller's startup, reports and cursor movement.
+They need no controller and never move your real cursor.
 
 ### 1.4 Install (recommended)
 
@@ -126,6 +126,8 @@ Plug in the controller with a USB cable that carries data. Within a second or tw
   arrow to see it). It shows the mode (green with a pointer = mouse, blue = controller, grey outline =
   not connected); hover over it for the same in words, and **left-click** it to toggle the mode.
   **Right-click** it for **Edit settings**, **Start at sign-in** and **Exit switch2mouse**.
+- **Games:** when a full-screen game comes to the front, switch2mouse goes to controller mode by itself, and
+  back to mouse mode when you leave the game. See [3.7](#37-games-automatic-controller-mode).
 - **Unplugging:** you can unplug and replug the controller at any time; switch2mouse wakes it up again
   automatically.
 
@@ -274,14 +276,30 @@ still show the mode in the meantime.
 | `font_size` | `12` | Text size in points (8 to 48). |
 
 The label is click-through and never takes the keyboard focus, so it cannot get in the way of what you
-are doing. It shows on the main screen. If it does not show up over a game, switch the game to
-borderless or windowed mode.
+are doing. It shows on the main screen. While switch2mouse sees a full-screen game in front
+([3.7](#37-games-automatic-controller-mode)), the label stays hidden.
 
 ### 3.6 `[sound]`
 
 | Setting | Default | What it does |
 |---|---|---|
 | `toggle` | `1` | `1` = short two-note sound when the mode changes (rising = mouse mode, falling = controller mode); `0` = silent |
+
+### 3.7 `[games]`: automatic controller mode
+
+| Setting | Default | What it does |
+|---|---|---|
+| `auto_controller_mode` | `1` | `1` = controller mode while a full-screen game is in front, and back to mouse mode after it; `0` = only change the mode by hand |
+
+It is on even if your `switch2mouse.ini` is older and has no `[games]` section.
+
+- **What counts as a game:** a window that covers the whole screen and has no title bar, or a program
+  Windows reports as running in full-screen Direct3D. The desktop, Chrome- and Firefox-based browsers, the
+  MPC-HC video player and Remote Desktop are left out.
+- **A game in a window** is not noticed. Press your `toggle` button for those.
+- **Another full-screen program**, such as a different video player, can be taken for a game. Press `toggle`
+  to get mouse mode back; switch2mouse then leaves the mode alone until you leave that program.
+- The switch takes about half a second, and mouse mode comes back only if it was on before the game.
 
 ---
 
@@ -389,6 +407,11 @@ reg delete HKLM\SYSTEM\CurrentControlSet\Control\UsbFlags\057E20090210 /v osvc /
   under your user's `Software\Microsoft\Windows\CurrentVersion\Run` key), and only when you click
   **Start at sign-in**. The installer creates only the Program Files folder, the scheduled task, the
   desktop shortcut and, with `-StartAtLogon`, that entry; the uninstaller removes all of them.
+- **Games and anti-cheat.** switch2mouse installs no driver and never opens, reads or changes a game. To notice
+  one, it only looks at the front window's type, style and size, and asks Windows whether something is running
+  in full-screen Direct3D. In mouse mode it sends simulated mouse and keyboard input, which some anti-cheat
+  software may object to; in controller mode it sends none. Each game sets its own rules, so nobody can
+  promise it is allowed everywhere: **exit switch2mouse from the tray before playing a game with anti-cheat.**
 - **What administrator mode means.** When installed, switch2mouse runs with administrator rights so it can
   click inside admin windows. To keep that safe:
   - the installed `switch2mouse.exe` lives in `C:\Program Files\switch2mouse\`, which only administrators can

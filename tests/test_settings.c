@@ -550,6 +550,108 @@ static void test_smooth_motion(void)
     CloseHandle(timer);
 }
 
+/* Which front windows count as a full-screen game; sizes are from a real 2560x1440 screen. */
+static void test_game_window(void)
+{
+    static const RECT screen = {0, 0, 2560, 1440}, left_screen = {-1920, 0, 0, 1080};
+    static const RECT maximized = {-8, -8, 2568, 1400}, over_taskbar = {-8, -8, 2568, 1448}, window = {100, 100, 1380, 820};
+    const LONG popup = (LONG)(WS_POPUP | WS_VISIBLE), framed = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+
+    CHECK(looks_like_game(L"UnrealWindow", popup, &screen, &screen, 0));
+    CHECK(looks_like_game(L"UnrealWindow", popup, &left_screen, &left_screen, 0));
+    CHECK(!looks_like_game(L"UnrealWindow", popup, &left_screen, &screen, 0));
+    CHECK(!looks_like_game(L"UnrealWindow", framed, &window, &screen, 0));
+    CHECK(!looks_like_game(L"UnrealWindow", framed, &maximized, &screen, 0));
+    CHECK(!looks_like_game(L"CabinetWClass", framed, &over_taskbar, &screen, 0)); /* maximized, taskbar hides itself */
+    CHECK(looks_like_game(L"Old game", framed, &screen, &screen, 1));             /* Direct3D has the whole screen */
+
+    CHECK(!looks_like_game(L"Progman", popup, &screen, &screen, 0));
+    CHECK(!looks_like_game(L"WorkerW", popup, &screen, &screen, 0));
+    CHECK(!looks_like_game(L"Windows.UI.Core.CoreWindow", popup, &screen, &screen, 0));
+    CHECK(!looks_like_game(L"Chrome_WidgetWin_1", popup, &screen, &screen, 0)); /* a video in Brave */
+    CHECK(!looks_like_game(L"MozillaWindowClass", popup, &screen, &screen, 0));
+    CHECK(!looks_like_game(L"MediaPlayerClassicW", popup, &screen, &screen, 0));
+    CHECK(!looks_like_game(L"TscShellContainerClass", popup, &screen, &screen, 0));
+}
+
+static void seen_twice(int game)
+{
+    auto_mode(game);
+    auto_mode(game);
+}
+
+/* The mode follows the game, but a change made by hand wins. */
+static void test_auto_mode(void)
+{
+    memset(&g_auto, 0, sizeof g_auto);
+    g_mouse_mode = 1;
+    auto_mode(1);
+    CHECK(g_mouse_mode == 1 && !g_auto.game); /* one look is not enough: some windows only flash by */
+    auto_mode(0);
+    auto_mode(1);
+    CHECK(g_mouse_mode == 1);
+    auto_mode(1);
+    CHECK(g_mouse_mode == 0 && g_auto.game);
+    seen_twice(-1); /* cannot tell, e.g. a permission prompt: no change */
+    CHECK(g_mouse_mode == 0 && g_auto.game);
+    seen_twice(0);
+    CHECK(g_mouse_mode == 1 && !g_auto.game);
+
+    seen_twice(1); /* toggled back to mouse mode during the game: stays */
+    g_mouse_mode = 1;
+    seen_twice(1);
+    CHECK(g_mouse_mode == 1);
+    g_mouse_mode = 0; /* and to controller mode again: stays after the game too */
+    seen_twice(1);
+    seen_twice(0);
+    CHECK(g_mouse_mode == 0);
+
+    seen_twice(1); /* already in controller mode before the game: not changed afterwards */
+    seen_twice(0);
+    CHECK(g_mouse_mode == 0);
+    g_mouse_mode = 1;
+    memset(&g_auto, 0, sizeof g_auto);
+}
+
+/* No status label over a game, whatever [overlay] says. */
+static void test_no_label_over_game(void)
+{
+    settings_defaults(&g_ui_cfg);
+    g_osd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"", WS_POPUP, -32000, -32000, 1, 1,
+                            NULL, NULL, NULL, NULL);
+    CHECK(g_osd != NULL);
+    for (g_ui_cfg.overlay = 1; g_ui_cfg.overlay <= 2; g_ui_cfg.overlay++) {
+        osd_refresh(1);
+        CHECK(IsWindowVisible(g_osd));
+        g_auto.game = 1;
+        osd_refresh(1);
+        CHECK(!IsWindowVisible(g_osd));
+        g_auto.game = 0;
+    }
+    DestroyWindow(g_osd);
+    g_osd = NULL;
+}
+
+static void test_games_setting(void)
+{
+    static const char off[] = "[games]\nauto_controller_mode = 0\n";
+    static const char bad[] = "[games]\nauto_controller_mode = maybe\nsomething = 1\n";
+    Settings s;
+    char err[1024];
+
+    use_file(L"switch2mouse-test-games.ini");
+    DeleteFileW(g_ini);
+    settings_load(&s, err, sizeof err);
+    CHECK(s.auto_game == 1); /* on unless switched off, also with an older settings file */
+    write_bytes(off, sizeof off - 1);
+    settings_load(&s, err, sizeof err);
+    CHECK(s.auto_game == 0 && err[0] == 0);
+    write_bytes(bad, sizeof bad - 1);
+    settings_load(&s, err, sizeof err);
+    CHECK(s.auto_game == 1 && strstr(err, "line 2:") && strstr(err, "line 3:"));
+    DeleteFileW(g_ini);
+}
+
 /* Start at sign-in, pointed at a throwaway key under HKCU\Software\switch2mouse-test, never at the real
    Run key. The key is deleted again afterwards. */
 static void test_autostart(void)
@@ -612,6 +714,10 @@ int main(int argc, char **argv)
     test_switch1_packets();
     test_switch1_startup();
     test_smooth_motion();
+    test_game_window();
+    test_auto_mode();
+    test_no_label_over_game();
+    test_games_setting();
     test_autostart();
     printf(fails ? "%d check(s) FAILED\n" : "all checks passed\n", fails);
     return fails != 0;

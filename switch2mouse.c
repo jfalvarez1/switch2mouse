@@ -87,6 +87,8 @@
 #define IDI_TRAY_CONTROLLER 3
 #define IDI_TRAY_OFF        4
 #define TIMER_OSD 2
+#define TIMER_GAME 3
+#define GAME_MS 250 /* time between two looks at the front window */
 
 static const struct { const char *name; int code; } BUTTONS[] = {
     {"A", BTN_A}, {"B", BTN_B}, {"X", BTN_X}, {"Y", BTN_Y},
@@ -140,6 +142,7 @@ typedef struct {
     int cursor_stick, scroll_stick; /* 0 = left, 1 = right, -1 = none */
     UCHAR led_mouse, led_controller;
     int toggle_sound;
+    int auto_game;          /* controller mode while a full-screen game is in front */
     int overlay;            /* 0 = off, 1 = briefly after a toggle, 2 = always */
     double overlay_seconds;
     int overlay_pos;        /* index into OVERLAY_POSITIONS */
@@ -171,6 +174,13 @@ static volatile LONG g_cfg_ready;
 static Settings w_cfg;    /* worker thread's copy */
 static Settings g_ui_cfg; /* UI thread's copy */
 static volatile LONG g_connected;
+
+/* UI thread: what auto_mode knows about the front window. */
+static struct {
+    int game; /* a full-screen game is in front */
+    int seen; /* the latest look, not yet confirmed by a second one */
+    int ours; /* controller mode was set for the game, so undo it afterwards */
+} g_auto;
 
 static HWND g_osd;
 static HFONT g_osd_font;
@@ -681,6 +691,7 @@ static void settings_defaults(Settings *s)
     s->led_mouse = DEF_LED_MOUSE;
     s->led_controller = DEF_LED_CONTROLLER;
     s->toggle_sound = 1;
+    s->auto_game = 1;
     s->overlay = 1;
     s->overlay_seconds = 2.0;
     s->overlay_pos = 0;
@@ -794,6 +805,14 @@ static const char *apply_setting(Settings *s, const char *sec, const char *key, 
         if (!_stricmp(key, "toggle")) {
             if (!(e = read_number(val, 0, 1, &v)))
                 s->toggle_sound = v != 0;
+            return e;
+        }
+        return "unknown setting";
+    }
+    if (!_stricmp(sec, "games")) {
+        if (!_stricmp(key, "auto_controller_mode")) {
+            if (!(e = read_number(val, 0, 1, &v)))
+                s->auto_game = v != 0;
             return e;
         }
         return "unknown setting";
@@ -1460,7 +1479,7 @@ static void osd_refresh(int toggled)
 
     if (!g_osd)
         return;
-    if (c->overlay == 0) {
+    if (c->overlay == 0 || g_auto.game) { /* never draw over a game */
         ShowWindow(g_osd, SW_HIDE);
         return;
     }
@@ -1582,6 +1601,64 @@ static int autostart_set(int on)
                            (DWORD)((wcslen(exe) + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
 }
 
+/* Window types that can fill the screen without being a game: parts of Windows, browsers and apps built on them,
+   the MPC-HC video player and Remote Desktop. */
+static const wchar_t *NOT_GAMES[] = {
+    L"Progman", L"WorkerW", L"Windows.UI.Core.CoreWindow", L"XamlExplorerHostIslandWindow",
+    L"Chrome_WidgetWin_1", L"MozillaWindowClass", L"MediaPlayerClassicW", L"TscShellContainerClass",
+};
+
+static int looks_like_game(const wchar_t *cls, LONG style, const RECT *win, const RECT *screen, int d3d_fullscreen)
+{
+    for (size_t i = 0; i < sizeof NOT_GAMES / sizeof NOT_GAMES[0]; i++)
+        if (!wcscmp(cls, NOT_GAMES[i]))
+            return 0;
+    if (d3d_fullscreen)
+        return 1;
+    return (style & WS_CAPTION) != WS_CAPTION && win->left <= screen->left && win->top <= screen->top &&
+           win->right >= screen->right && win->bottom >= screen->bottom;
+}
+
+/* 1 = a full-screen game is in front, 0 = not, -1 = cannot tell (for example while a permission prompt is open).
+   Only looks at the window; never opens the program it belongs to. */
+static int game_in_front(void)
+{
+    HWND w = GetForegroundWindow();
+    QUERY_USER_NOTIFICATION_STATE state;
+    MONITORINFO mi;
+    wchar_t cls[64];
+    RECT r;
+
+    mi.cbSize = sizeof mi;
+    if (!w || !GetClassNameW(w, cls, 64) || !GetWindowRect(w, &r) ||
+        !GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mi))
+        return -1;
+    if (FAILED(SHQueryUserNotificationState(&state)))
+        state = QUNS_ACCEPTS_NOTIFICATIONS;
+    return looks_like_game(cls, GetWindowLongW(w, GWL_STYLE), &r, &mi.rcMonitor, state == QUNS_RUNNING_D3D_FULL_SCREEN);
+}
+
+/* Takes one look's answer. Two equal ones in a row switch to controller mode for a game, and back after it,
+   unless the mode was changed by hand meanwhile. */
+static void auto_mode(int game)
+{
+    if (game < 0)
+        return;
+    if (g_mouse_mode)
+        g_auto.ours = 0;
+    if (game != g_auto.seen) {
+        g_auto.seen = game;
+        return;
+    }
+    if (game == g_auto.game)
+        return;
+    g_auto.game = game;
+    if (game)
+        g_auto.ours = InterlockedExchange(&g_mouse_mode, 0) != 0;
+    else if (g_auto.ours)
+        InterlockedExchange(&g_mouse_mode, 1);
+}
+
 static LRESULT CALLBACK wndproc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == WM_TRAY) {
@@ -1611,6 +1688,13 @@ static LRESULT CALLBACK wndproc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
     }
     if (msg == WM_TIMER && wp == TIMER_INI) {
         settings_reload(1, 1);
+        return 0;
+    }
+    if (msg == WM_TIMER && wp == TIMER_GAME) {
+        int was = g_auto.game;
+        auto_mode(g_ui_cfg.auto_game ? game_in_front() : 0);
+        if (g_auto.game != was)
+            osd_refresh(0);
         return 0;
     }
     if (msg == WM_MODE) {
@@ -1729,6 +1813,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     g_mouse_mode = g_cfg_new.start_in_mouse_mode;
     tray_update(1);
     SetTimer(g_wnd, TIMER_INI, 1000, NULL);
+    SetTimer(g_wnd, TIMER_GAME, GAME_MS, NULL);
 
     thread = CreateThread(NULL, 0, worker, NULL, 0, NULL);
     while (GetMessageW(&m, NULL, 0, 0) > 0) {
