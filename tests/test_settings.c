@@ -6,6 +6,7 @@
 #define _UNICODE
 #include <windows.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
 
 /* The tests never touch the real mouse: movement and wheel turns are added up here instead. */
 static struct { int moves, dx, dy, wheel, other, downs, ups; DWORD last; } sent;
@@ -42,6 +43,28 @@ static HRESULT test_state(QUERY_USER_NOTIFICATION_STATE *s) { *s = front_state; 
 #define GetForegroundWindow test_front
 #define GetWindowThreadProcessId test_pid
 #define SHQueryUserNotificationState test_state
+
+/* And which programs are running. */
+static struct { DWORD pid, parent; const wchar_t *name; } programs[16];
+static int nprograms, next_program;
+static BOOL test_next(HANDLE snap, PROCESSENTRY32W *e)
+{
+    (void)snap;
+    if (next_program >= nprograms)
+        return FALSE;
+    e->th32ProcessID = programs[next_program].pid;
+    e->th32ParentProcessID = programs[next_program].parent;
+    wcscpy(e->szExeFile, programs[next_program++].name);
+    return TRUE;
+}
+static BOOL test_first(HANDLE snap, PROCESSENTRY32W *e) { next_program = 0; return test_next(snap, e); }
+static HANDLE test_snapshot(DWORD flags, DWORD pid) { (void)flags; (void)pid; return CreateEventW(NULL, TRUE, FALSE, NULL); }
+#define CreateToolhelp32Snapshot test_snapshot
+static int quits;
+static void test_quit(int code) { (void)code; quits++; }
+#define PostQuitMessage test_quit
+#define Process32FirstW test_first
+#define Process32NextW test_next
 #define wWinMain switch2mouse_wWinMain_unused
 #include "../switch2mouse.c"
 
@@ -139,7 +162,7 @@ static void test_shipped_file(const char *path)
     CHECK(bound(&s, "CAPTURE")->toggle && !bound(&s, "L")->mouse && !bound(&s, "L")->nkeys);
     CHECK(bound(&s, "LSTICK")->mouse == 1 && bound(&s, "LSTICK")->keys[0] == VK_CONTROL);
     CHECK(count_bound(&s) == 5);
-    CHECK(s.auto_game == 1);
+    CHECK(s.auto_game == 1 && s.close_for_anti_cheat == 1);
 }
 
 static void test_bad_file(void)
@@ -631,6 +654,8 @@ static void start_auto(int mouse_mode)
 {
     settings_defaults(&g_ui_cfg);
     memset(&g_auto, 0, sizeof g_auto);
+    memset(&g_known, 0, sizeof g_known);
+    g_switched_at = 0;
     g_mouse_mode = mouse_mode;
 }
 
@@ -730,6 +755,201 @@ static void test_no_label_over_game(void)
     start_auto(1);
 }
 
+static void run_program(DWORD pid, DWORD parent, const wchar_t *name)
+{
+    programs[nprograms].pid = pid;
+    programs[nprograms].parent = parent;
+    programs[nprograms++].name = name;
+}
+
+static void set_value(const wchar_t *key, const wchar_t *name, DWORD type, const void *data, DWORD size)
+{
+    CHECK(RegSetKeyValueW(HKEY_CURRENT_USER, key, name, type, data, size) == ERROR_SUCCESS);
+}
+
+static int taken_for_game(HWND w, DWORD pid)
+{
+    start_auto(1);
+    look(w, pid, 1);
+    return !g_mouse_mode;
+}
+
+/* Games in a window or built on a browser, known from Windows' and Steam's own records. The records are under a
+   throwaway key here. */
+static void test_known_games(void)
+{
+    enum { EXPLORER = 12, DOLPHIN = 20, NOTEPAD = 24, STEAM = 40, STEAM_UI = 44, LAUNCHER = 48, STEAM_GAME = 52, LOOP = 56 };
+    static const wchar_t dolphin[] = L"C:\\Games\\Dolphin-x64\\Dolphin.exe";
+    static const wchar_t steam_key[] = L"Software\\switch2mouse-test\\Steam";
+    const DWORD app = 620, none = 0;
+    WNDCLASSW wc = {0};
+    HWND browser_window;
+
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\switch2mouse-test");
+    g_games_key = L"Software\\switch2mouse-test\\Games";
+    g_steam_key = steam_key;
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.lpszClassName = L"Chrome_WidgetWin_1";
+    RegisterClassW(&wc);
+    browser_window = CreateWindowExW(0, wc.lpszClassName, L"", WS_POPUP, 0, 0, GetSystemMetrics(SM_CXSCREEN),
+                                     GetSystemMetrics(SM_CYSCREEN), NULL, NULL, NULL, NULL);
+    CHECK(browser_window != NULL);
+
+    nprograms = 0;
+    run_program(4, 0, L"System");
+    run_program(EXPLORER, 8, L"explorer.exe"); /* 8 is gone */
+    run_program(DOLPHIN, EXPLORER, L"dolphin.exe");
+    run_program(NOTEPAD, EXPLORER, L"notepad.exe");
+    run_program(STEAM, EXPLORER, L"steam.exe");
+    run_program(STEAM_UI, STEAM, L"steamwebhelper.exe");
+    run_program(LAUNCHER, STEAM, L"launcher.exe");
+    run_program(STEAM_GAME, LAUNCHER, L"nw.exe");
+    run_program(LOOP, LOOP, L"loop.exe"); /* its parent's number was used again */
+
+    CHECK(!taken_for_game(other_window, DOLPHIN)); /* no records at all */
+    set_value(L"Software\\switch2mouse-test\\Games\\one", L"Type", REG_DWORD, &app, sizeof app); /* no path: never run here */
+    set_value(L"Software\\switch2mouse-test\\Games\\two", L"MatchedExeFullPath", REG_SZ, dolphin, sizeof dolphin);
+    CHECK(taken_for_game(other_window, DOLPHIN));
+    CHECK(!taken_for_game(other_window, NOTEPAD));
+    CHECK(!taken_for_game(other_window, 1000)); /* not in the list of programs */
+    look(other_window, NOTEPAD, 1);
+    look(other_window, DOLPHIN, 1); /* straight after another program */
+    CHECK(g_mouse_mode == 0);
+
+    CHECK(!taken_for_game(other_window, STEAM_GAME)); /* Steam says nothing yet */
+    set_value(steam_key, L"RunningAppID", REG_DWORD, &none, sizeof none);
+    CHECK(!taken_for_game(other_window, STEAM_GAME));
+    set_value(steam_key, L"RunningAppID", REG_DWORD, &app, sizeof app);
+    CHECK(taken_for_game(other_window, STEAM_GAME) && taken_for_game(other_window, LAUNCHER));
+    CHECK(taken_for_game(browser_window, STEAM_GAME));
+    CHECK(!taken_for_game(browser_window, NOTEPAD));
+    CHECK(!taken_for_game(other_window, STEAM) && !taken_for_game(other_window, STEAM_UI));
+    CHECK(!taken_for_game(other_window, EXPLORER) && !taken_for_game(other_window, LOOP));
+
+    set_value(steam_key, L"RunningAppID", REG_DWORD, &none, sizeof none); /* recorded a moment after the window opens */
+    CHECK(!taken_for_game(other_window, STEAM_GAME));
+    set_value(steam_key, L"RunningAppID", REG_DWORD, &app, sizeof app);
+    g_known.at -= KNOWN_MS;
+    look(other_window, STEAM_GAME, 1);
+    CHECK(g_mouse_mode == 0);
+
+    for (int i = 0; i < nprograms; i++)
+        if (programs[i].pid == LAUNCHER)
+            programs[i].pid = 1000; /* the launcher closes; nothing leads from the game to Steam any more */
+    g_known.at -= KNOWN_MS;
+    look(other_window, STEAM_GAME, LEAVE_LOOKS + 2);
+    CHECK(g_mouse_mode == 0 && g_auto.game == STEAM_GAME);
+    look(other_window, NOTEPAD, LEAVE_LOOKS); /* away and back */
+    CHECK(g_mouse_mode == 1);
+    look(other_window, STEAM_GAME, 1);
+    CHECK(g_mouse_mode == 0);
+    for (int i = 0; i < nprograms; i++)
+        if (programs[i].pid == STEAM_GAME)
+            programs[i].name = L"paint.exe"; /* the game has closed and another program got its number */
+    look(other_window, NOTEPAD, LEAVE_LOOKS);
+    look(other_window, STEAM_GAME, 1);
+    CHECK(g_mouse_mode == 1);
+
+    DestroyWindow(browser_window);
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\switch2mouse-test");
+    nprograms = 0;
+    start_auto(1);
+}
+
+/* The toggle button right after the mode changed by itself is a habit, and would undo it. */
+static void press_toggle(void)
+{
+    static const PadCal cal = {{2048, 2048, 1600, 1600, 1600, 1600}, {2048, 2048, 1600, 1600, 1600, 1600}};
+    UCHAR report[12] = {REPORT_PRO};
+    PadState s;
+
+    memset(&s, 0, sizeof s);
+    pack12(report + 6, 2048, 2048);
+    pack12(report + 9, 2048, 2048);
+    report[BTN_CAPTURE >> 8] |= BTN_CAPTURE & 0xFF;
+    handle_report(&s, report, &cal, 1e7);
+}
+
+static void test_toggle_habit(void)
+{
+    settings_defaults(&w_cfg);
+    start_auto(1);
+    press_toggle(); /* nothing happened by itself yet */
+    CHECK(g_mouse_mode == 0);
+    press_toggle();
+    CHECK(g_mouse_mode == 1);
+
+    look(game_window, 100, 1);
+    press_toggle();
+    CHECK(g_mouse_mode == 0); /* still controller mode */
+    g_switched_at -= HABIT_MS;
+    press_toggle();
+    CHECK(g_mouse_mode == 1); /* later it counts */
+
+    start_auto(0); /* in controller mode before the game already */
+    look(game_window, 100, 1);
+    press_toggle();
+    CHECK(g_mouse_mode == 0);
+
+    start_auto(1); /* the same when the game closes */
+    look(game_window, 100, 1);
+    g_switched_at -= HABIT_MS;
+    look(other_window, 300, LEAVE_LOOKS);
+    press_toggle();
+    CHECK(g_mouse_mode == 1);
+
+    start_auto(1); /* a click on the tray icon is no habit */
+    look(game_window, 100, 1);
+    wndproc(NULL, WM_TRAY, 0, WM_LBUTTONUP);
+    CHECK(g_mouse_mode == 1);
+
+    start_auto(1); /* nothing changes by itself when that is switched off */
+    g_ui_cfg.auto_game = 0;
+    look(game_window, 100, 1);
+    press_toggle();
+    CHECK(g_mouse_mode == 0);
+    start_auto(1);
+}
+
+static int closes(void)
+{
+    g_closing_for = NULL;
+    quits = 0;
+    wndproc(NULL, WM_TIMER, TIMER_ANTI_CHEAT, 0);
+    CHECK(!quits == !g_closing_for);
+    return quits;
+}
+
+/* switch2mouse closes itself when an anti-cheat starts. */
+static void test_anti_cheat(void)
+{
+    static const wchar_t *anti_cheats[] = {
+        L"EasyAntiCheat.exe", L"easyanticheat_eos.exe", L"BEService.exe", L"BEService_x64.exe",
+        L"EAAntiCheat.GameService.exe", L"vgc.exe", L"faceitclient.exe", L"faceitservice.exe",
+    };
+
+    start_auto(1);
+    nprograms = 0;
+    CHECK(!closes());
+    run_program(4, 0, L"System");
+    run_program(8, 4, L"vgcore.exe");
+    run_program(12, 4, L"My EasyAntiCheat.exe notes.exe");
+    CHECK(!closes());
+    for (size_t i = 0; i < sizeof anti_cheats / sizeof anti_cheats[0]; i++) {
+        nprograms = 3;
+        run_program(16, 4, anti_cheats[i]);
+        run_program(20, 4, L"game.exe");
+        if (!closes()) {
+            printf("FAIL not noticed: %ls\n", anti_cheats[i]);
+            fails++;
+        }
+    }
+    g_ui_cfg.close_for_anti_cheat = 0;
+    CHECK(!closes());
+    nprograms = 0;
+    start_auto(1);
+}
+
 static DWORD WINAPI read_thread(LPVOID pad)
 {
     static const PadCal cal = {{2048, 2048, 1600, 1600, 1600, 1600}, {2048, 2048, 1600, 1600, 1600, 1600}};
@@ -815,9 +1035,13 @@ static void test_input_stops(int model)
     feed(pipe, capture, 50);
     CHECK(g_mouse_mode == 1 && sent.downs == 1 && sent.ups == 1);
 
-    g_quit = 1;
-    feed(pipe, rest, 20);
+    feed(pipe, rest, 50);
+    feed(pipe, hold, 50);
+    CHECK(sent.downs == 2 && sent.ups == 1);
+    g_quit = 1; /* closing with B still held lets go of it */
+    feed(pipe, hold, 20);
     CHECK(WaitForSingleObject(thread, 2000) == WAIT_OBJECT_0);
+    CHECK(sent.downs == 2 && sent.ups == 2);
     g_quit = 0;
     g_connected = 0;
     CloseHandle(thread);
@@ -827,21 +1051,22 @@ static void test_input_stops(int model)
 
 static void test_games_setting(void)
 {
-    static const char off[] = "[games]\nauto_controller_mode = 0\n";
-    static const char bad[] = "[games]\nauto_controller_mode = maybe\nsomething = 1\n";
+    static const char off[] = "[games]\nauto_controller_mode = 0\nclose_for_anti_cheat = 0\n";
+    static const char bad[] = "[games]\nauto_controller_mode = maybe\nsomething = 1\nclose_for_anti_cheat = 2\n";
     Settings s;
     char err[1024];
 
     use_file(L"switch2mouse-test-games.ini");
     DeleteFileW(g_ini);
     settings_load(&s, err, sizeof err);
-    CHECK(s.auto_game == 1); /* on unless switched off, also with an older settings file */
+    CHECK(s.auto_game == 1 && s.close_for_anti_cheat == 1); /* on unless switched off, also with an older settings file */
     write_bytes(off, sizeof off - 1);
     settings_load(&s, err, sizeof err);
-    CHECK(s.auto_game == 0 && err[0] == 0);
+    CHECK(s.auto_game == 0 && s.close_for_anti_cheat == 0 && err[0] == 0);
     write_bytes(bad, sizeof bad - 1);
     settings_load(&s, err, sizeof err);
-    CHECK(s.auto_game == 1 && strstr(err, "line 2:") && strstr(err, "line 3:"));
+    CHECK(s.auto_game == 1 && s.close_for_anti_cheat == 1);
+    CHECK(strstr(err, "line 2:") && strstr(err, "line 3:") && strstr(err, "line 4:"));
     DeleteFileW(g_ini);
 }
 
@@ -911,6 +1136,9 @@ int main(int argc, char **argv)
     test_game_window();
     test_auto_mode();
     test_no_label_over_game();
+    test_known_games();
+    test_toggle_habit();
+    test_anti_cheat();
     test_input_stops(2);
     test_input_stops(1);
     test_games_setting();

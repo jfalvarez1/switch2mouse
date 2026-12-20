@@ -77,8 +77,8 @@ Double-click **`build.cmd`** in the switch2mouse folder. It creates `switch2mous
 If MSYS2 is not in `C:\msys64`, open `build.cmd` in Notepad and change the `set PATH=` line.
 
 Optional: `tests\run.cmd` builds and runs the tests: the `switch2mouse.ini` reader, the Start at sign-in
-entry, the switch to controller mode for full-screen games, and the Switch 1 Pro Controller's startup, reports
-and cursor movement. They need no controller and never move your real cursor. A small label may flash in the
+entry, the switch to controller mode for games, closing for an anti-cheat, and the Switch 1 Pro Controller's
+startup, reports and cursor movement. They need no controller and never move your real cursor. A small label may flash in the
 corner of the screen.
 
 ### 1.4 Install (recommended)
@@ -127,8 +127,9 @@ Plug in the controller with a USB cable that carries data. Within a second or tw
   arrow to see it). It shows the mode (green with a pointer = mouse, blue = controller, grey outline =
   not connected); hover over it for the same in words, and **left-click** it to toggle the mode.
   **Right-click** it for **Edit settings**, **Start at sign-in** and **Exit switch2mouse**.
-- **Games:** when a full-screen game comes to the front, switch2mouse goes to controller mode by itself, and
-  back to mouse mode when you leave the game. See [3.7](#37-games-automatic-controller-mode).
+- **Games:** when a game comes to the front, switch2mouse goes to controller mode by itself, and back to mouse
+  mode when you leave the game. When an anti-cheat starts, switch2mouse closes; start it again after the game.
+  See [3.7](#37-games-automatic-controller-mode).
 - **Unplugging:** you can unplug and replug the controller at any time; switch2mouse wakes it up again
   automatically.
 
@@ -277,7 +278,7 @@ still show the mode in the meantime.
 | `font_size` | `12` | Text size in points (8 to 48). |
 
 The label is click-through and never takes the keyboard focus, so it cannot get in the way of what you
-are doing. It shows on the main screen. While switch2mouse sees a full-screen game in front
+are doing. It shows on the main screen. While switch2mouse sees a game in front
 ([3.7](#37-games-automatic-controller-mode)), the label stays hidden, even with `auto_controller_mode = 0`.
 The sound and the lights still tell you the mode.
 
@@ -291,24 +292,37 @@ The sound and the lights still tell you the mode.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `auto_controller_mode` | `1` | `1` = controller mode while a full-screen game is in front, and back to mouse mode after it; `0` = only change the mode by hand |
+| `auto_controller_mode` | `1` | `1` = controller mode while a game is in front, and back to mouse mode after it; `0` = only change the mode by hand |
+| `close_for_anti_cheat` | `1` | `1` = switch2mouse closes when an anti-cheat starts; `0` = it keeps running |
 
-It is on even if your `switch2mouse.ini` is older and has no `[games]` section.
+Both are on even if your `switch2mouse.ini` is older and does not have them.
 
-- **What counts as a game:** a window that covers its whole screen and has no title bar, or any window that
-  covers its screen while Windows reports full-screen Direct3D.
-- **What does not:** the desktop, Start and Task View, the screen savers that come with Windows, File Explorer,
-  Windows Terminal and the console, newer Windows apps such as Photos, Chrome- and Firefox-based browsers and
-  apps built on them, MPC-HC, SumatraPDF, JPEGView, Zed, PowerPoint slide shows and Remote Desktop.
-- **Games it can miss:** games in a window, games built on a browser engine (Electron or NW.js), and possibly
-  some Microsoft Store games. Press your `toggle` button before playing those.
-- **Another full-screen program**, such as a different video player, can be taken for a game. Press `toggle`
-  to get mouse mode back; switch2mouse then leaves the mode alone until you leave that program or another
-  full-screen program comes to the front.
-- **Do not press `toggle` when a game starts.** switch2mouse has already switched by then, so that would turn
-  mouse mode back on in the game.
+- **What counts as a game:**
+  - a window that covers its whole screen and has no title bar, or any window that covers its screen while
+    Windows reports full-screen Direct3D;
+  - in a window too: a program with the same file name as one Windows has recorded as a game on this PC;
+  - in a window too, while Steam says a game is running: a program that Steam started, itself or through a launcher.
+- **What does not**, unless Windows or Steam knows it as a game: the desktop, Start and Task View, the screen
+  savers that come with Windows, File Explorer, Windows Terminal and the console, newer Windows apps such as
+  Photos, Chrome- and Firefox-based browsers and apps built on them, MPC-HC, SumatraPDF, JPEGView, Zed,
+  PowerPoint slide shows and Remote Desktop.
+- **Games it can miss:** games in a window or built on a browser engine (Electron or NW.js) that neither Windows
+  nor Steam knows, Steam games whose launcher has closed before the game came to the front, and possibly some
+  Microsoft Store games. Press your `toggle` button before playing those.
+- **Another program can be taken for a game:** for example a different full-screen video player, a browser that
+  Steam opened while a game runs, or the menus of an emulator such as Dolphin. Press `toggle` to get mouse mode
+  back; switch2mouse then leaves the mode alone until you leave that program or another game comes to the front.
+- **`toggle` does nothing for 2 seconds after switch2mouse has noticed a game**, or has gone back to mouse mode
+  after one, so that pressing it out of habit when a game starts does not turn mouse mode back on. A click on the
+  tray icon always works.
 - switch2mouse looks at the front window 20 times a second, so it switches almost at once. Mouse mode comes
   back about half a second after you leave the game, and only if it was on before.
+- **Anti-cheat:** once a second, switch2mouse looks for the programs of Easy Anti-Cheat, BattlEye, EA Javelin
+  Anticheat, Riot Vanguard and FACEIT. When one is running, it lets go of the controller, shows a notice (which
+  Windows may hold back during a game) and closes. **It does not come back by itself:** start it again after the
+  game. If one is already running when you start switch2mouse, it tells you so and does not start. Riot Vanguard
+  can be set to start with Windows; then switch2mouse does not start until you exit Vanguard or set
+  `close_for_anti_cheat = 0`. It does not look for other anti-cheats, such as Valve's VAC or PunkBuster.
 
 ---
 
@@ -352,8 +366,10 @@ is not touched; delete it yourself if you like.
 | Cursor stops working over Task Manager or other admin windows | switch2mouse is running without administrator rights. Use `install.cmd`, then start switch2mouse from the desktop shortcut. |
 | "switch2mouse is already running" | It is already in the tray. Right-click the tray icon → Exit switch2mouse first if you want to restart it. |
 | Lights do not change when toggling | Another program that talks to the controller directly (for example Dolphin) is open; see [3.4](#34-lights). The label and sound still show the mode. |
-| It goes to controller mode by itself | It takes the full-screen program in front for a game; see [3.7](#37-games-automatic-controller-mode). Press `toggle` (Capture) to get mouse mode back, or set `auto_controller_mode = 0`. |
-| It stays in mouse mode in a game | It did not notice the game, for example because it runs in a window; see [3.7](#37-games-automatic-controller-mode). Press `toggle` (Capture). |
+| It goes to controller mode by itself | It takes the program in front for a game; see [3.7](#37-games-automatic-controller-mode). Press `toggle` (Capture) to get mouse mode back, or set `auto_controller_mode = 0`. |
+| It stays in mouse mode in a game | It did not notice the game; see [3.7](#37-games-automatic-controller-mode). Press `toggle` (Capture). |
+| `toggle` (Capture) does nothing when a game starts or closes | On purpose, for 2 seconds; see [3.7](#37-games-automatic-controller-mode). Press it again after that, or click the tray icon. |
+| switch2mouse closed by itself, or says an anti-cheat is running | On purpose; see [3.7](#37-games-automatic-controller-mode). Start it again after the game. |
 | Cursor drifts by itself | Raise `deadzone` in `switch2mouse.ini` (for example to `0.18`). |
 | Too fast or too slow | Change `cursor_speed` in `switch2mouse.ini`, or Windows' pointer speed setting. |
 | A button does nothing | In mouse mode, only buttons listed under `[buttons]` in `switch2mouse.ini` do something. Check the spelling; switch2mouse shows a message for lines it cannot read. |
@@ -410,7 +426,8 @@ reg delete HKLM\SYSTEM\CurrentControlSet\Control\UsbFlags\057E20090210 /v osvc /
 ## 7. Security and privacy
 
 - **No network code.** switch2mouse uses only these Windows libraries: `kernel32`, `advapi32` (to check
-  whether it runs as administrator, and for the Start at sign-in entry), `user32`, `gdi32` (to draw the status label), `shell32`, `winmm`
+  whether it runs as administrator, for the Start at sign-in entry, and to read which games Windows and Steam
+  know), `user32`, `gdi32` (to draw the status label), `shell32`, `winmm`
   (to play the toggle sound), `setupapi`, `hid`, `winusb` and the C runtime. It never connects to the internet or the local network,
   and it never opens a port, so nobody can connect to it.
 - **Nothing is stored or sent.** switch2mouse only reads `switch2mouse.ini`; it writes no files and no logs.
@@ -419,11 +436,14 @@ reg delete HKLM\SYSTEM\CurrentControlSet\Control\UsbFlags\057E20090210 /v osvc /
   **Start at sign-in**. The installer creates only the Program Files folder, the scheduled task, the
   desktop shortcut and, with `-StartAtLogon`, that entry; the uninstaller removes all of them.
 - **Games and anti-cheat.** switch2mouse installs no driver and never opens, reads or changes a game. To notice
-  one, it only asks Windows for the front window's type, style, size and process number, and whether something
-  is running in full-screen Direct3D. In mouse mode it sends simulated mouse and keyboard input, which some
-  anti-cheat software may object to. In controller mode it sends none, except that it lets go of a button or
-  key that was still held when the mode changed. Each game sets its own rules, so nobody can promise it is
-  allowed everywhere: **exit switch2mouse from the tray before playing a game with anti-cheat.**
+  one, it only asks Windows for the front window's type, style, size and process number, whether something is
+  running in full-screen Direct3D, and the names of the running programs and which program started which; and it
+  reads two records in your user's registry: the games Windows has recognized, and whether Steam says a game is
+  running. In mouse mode it sends simulated mouse and keyboard input, which some anti-cheat software may object
+  to. In controller mode it sends none, except that it lets go of a button or key that was still held when the
+  mode changed. It closes for the anti-cheats it knows ([3.7](#37-games-automatic-controller-mode)). Each game
+  sets its own rules, so nobody can promise it is allowed everywhere: **before playing a game with another
+  anti-cheat, exit switch2mouse from the tray.**
 - **What administrator mode means.** When installed, switch2mouse runs with administrator rights so it can
   click inside admin windows. To keep that safe:
   - the installed `switch2mouse.exe` lives in `C:\Program Files\switch2mouse\`, which only administrators can
@@ -461,7 +481,8 @@ on its second USB interface (which Windows already drives with its built-in WinU
    presses (as mapped in `switch2mouse.ini`) with the Windows `SendInput` function.
 
 switch2mouse checks once a second whether `switch2mouse.ini` has changed, and reloads it if so. Twenty times a
-second it looks at the front window to notice full-screen games ([3.7](#37-games-automatic-controller-mode)).
+second it looks at the front window to notice games, and once a second it looks through the names of the running
+programs for an anti-cheat ([3.7](#37-games-automatic-controller-mode)).
 
 A Switch 1 Pro Controller has no second interface: the handshake, calibration, player lights and input reports
 (format `0x30`) all go through its HID interface. It has no C, GL or GR button, so actions set for those do nothing.

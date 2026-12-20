@@ -16,6 +16,7 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
 #include <setupapi.h>
 #include <winusb.h>
 #include <hidsdi.h>
@@ -90,6 +91,11 @@
 #define TIMER_GAME 3
 #define GAME_MS     50 /* time between two looks at the front window */
 #define LEAVE_LOOKS 10 /* looks in a row without the game before it counts as left */
+#define KNOWN_MS  1000 /* how long an answer of known_game is used again */
+#define HABIT_MS  2000 /* the toggle button does nothing this long after the mode changed by itself */
+#define TIMER_ANTI_CHEAT 4
+#define ANTI_CHEAT_MS 1000
+#define NOTICE_MS 4000 /* how long the notice about closing for an anti-cheat stays */
 
 static const struct { const char *name; int code; } BUTTONS[] = {
     {"A", BTN_A}, {"B", BTN_B}, {"X", BTN_X}, {"Y", BTN_Y},
@@ -143,7 +149,8 @@ typedef struct {
     int cursor_stick, scroll_stick; /* 0 = left, 1 = right, -1 = none */
     UCHAR led_mouse, led_controller;
     int toggle_sound;
-    int auto_game;          /* controller mode while a full-screen game is in front */
+    int auto_game;          /* controller mode while a game is in front */
+    int close_for_anti_cheat;
     int overlay;            /* 0 = off, 1 = briefly after a toggle, 2 = always */
     double overlay_seconds;
     int overlay_pos;        /* index into OVERLAY_POSITIONS */
@@ -178,10 +185,21 @@ static volatile LONG g_connected;
 
 /* UI thread: what auto_mode knows about the front window. */
 static struct {
-    DWORD game; /* process ID of the full-screen game in front, 0 = none */
+    DWORD game; /* process ID of the game in front, 0 = none */
     int away;   /* looks in a row without it */
     int ours;   /* controller mode was set for the game, so undo it afterwards */
 } g_auto;
+
+/* UI thread: the latest answer of known_game, and the latest program it took for a game. */
+static struct {
+    DWORD pid, at;
+    int game;
+    DWORD last;
+    wchar_t last_exe[MAX_PATH];
+} g_known;
+
+static volatile LONG64 g_switched_at; /* GetTickCount64 when the mode last changed by itself */
+static const wchar_t *g_closing_for;  /* name of the anti-cheat switch2mouse closes for */
 
 static HWND g_osd;
 static HFONT g_osd_font;
@@ -693,6 +711,7 @@ static void settings_defaults(Settings *s)
     s->led_controller = DEF_LED_CONTROLLER;
     s->toggle_sound = 1;
     s->auto_game = 1;
+    s->close_for_anti_cheat = 1;
     s->overlay = 1;
     s->overlay_seconds = 2.0;
     s->overlay_pos = 0;
@@ -814,6 +833,11 @@ static const char *apply_setting(Settings *s, const char *sec, const char *key, 
         if (!_stricmp(key, "auto_controller_mode")) {
             if (!(e = read_number(val, 0, 1, &v)))
                 s->auto_game = v != 0;
+            return e;
+        }
+        if (!_stricmp(key, "close_for_anti_cheat")) {
+            if (!(e = read_number(val, 0, 1, &v)))
+                s->close_for_anti_cheat = v != 0;
             return e;
         }
         return "unknown setting";
@@ -1204,6 +1228,12 @@ static int wait_report(HANDLE ready, HANDLE timer, PadState *s, const UCHAR *las
     return WaitForSingleObject(ready, 200) == WAIT_OBJECT_0;
 }
 
+/* The toggle button right after the mode changed by itself is most likely a habit, and would undo the change. */
+static int toggle_allowed(void)
+{
+    return GetTickCount64() - (ULONGLONG)g_switched_at >= HABIT_MS;
+}
+
 static void handle_report(PadState *s, const UCHAR *d, const PadCal *cal, double freq)
 {
     const Settings *c = &w_cfg;
@@ -1213,7 +1243,9 @@ static void handle_report(PadState *s, const UCHAR *d, const PadCal *cal, double
         const Action *a = &c->bind[i];
         if (down && !s->down[i]) {
             if (a->toggle) {
-                InterlockedXor(&g_mouse_mode, 1);
+                LONG mode = g_mouse_mode; /* read first: a change by itself after this makes the exchange fail */
+                if (toggle_allowed())
+                    InterlockedCompareExchange(&g_mouse_mode, !mode, mode);
             } else if (g_mouse_mode && (a->mouse || a->nkeys)) {
                 action_down(a);
                 s->held_action[i] = *a;
@@ -1632,10 +1664,111 @@ static int looks_like_game(const wchar_t *cls, LONG style, const RECT *win, cons
     return (style & WS_CAPTION) != WS_CAPTION && (style & maximized) != maximized;
 }
 
+static const wchar_t *g_games_key = L"System\\GameConfigStore\\Children"; /* games Windows has recognized */
+static const wchar_t *g_steam_key = L"Software\\Valve\\Steam";
+
+/* Finds a program in a snapshot of the running ones. The snapshot only has their names and numbers; nothing is
+   opened. */
+static int find_program(HANDLE snap, DWORD pid, PROCESSENTRY32W *e)
+{
+    e->dwSize = sizeof *e;
+    for (BOOL ok = Process32FirstW(snap, e); ok; ok = Process32NextW(snap, e))
+        if (e->th32ProcessID == pid)
+            return 1;
+    return 0;
+}
+
+/* Windows keeps the path of each game it has recognized and run. */
+static int windows_knows(const wchar_t *exe)
+{
+    wchar_t sub[256], path[1024];
+    DWORD len = 256;
+    HKEY k;
+    int found = 0;
+
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, g_games_key, 0, KEY_READ, &k) != ERROR_SUCCESS)
+        return 0;
+    for (DWORD i = 0; !found && RegEnumKeyExW(k, i, sub, &len, NULL, NULL, NULL, NULL) == ERROR_SUCCESS; i++, len = 256) {
+        DWORD size = sizeof path;
+        if (RegGetValueW(k, sub, L"MatchedExeFullPath", RRF_RT_REG_SZ, NULL, path, &size) == ERROR_SUCCESS) {
+            const wchar_t *name = wcsrchr(path, L'\\');
+            found = !_wcsicmp(name ? name + 1 : path, exe);
+        }
+    }
+    RegCloseKey(k);
+    return found;
+}
+
+/* While Steam says that a game runs: whether Steam started this program, itself or through a launcher. */
+static int from_steam(HANDLE snap, PROCESSENTRY32W e)
+{
+    static const wchar_t *OWN[] = {L"steam.exe", L"steamwebhelper.exe", L"gameoverlayui.exe", L"gameoverlayui64.exe"};
+    DWORD app = 0, size = sizeof app;
+
+    if (RegGetValueW(HKEY_CURRENT_USER, g_steam_key, L"RunningAppID", RRF_RT_REG_DWORD, NULL, &app, &size) !=
+            ERROR_SUCCESS || !app)
+        return 0;
+    for (size_t i = 0; i < sizeof OWN / sizeof OWN[0]; i++)
+        if (!_wcsicmp(e.szExeFile, OWN[i]))
+            return 0;
+    for (int i = 0; i < 8 && find_program(snap, e.th32ParentProcessID, &e); i++)
+        if (!_wcsicmp(e.szExeFile, L"steam.exe"))
+            return 1;
+    return 0;
+}
+
+/* Whether a program is a game by Windows' or Steam's own records, whatever its window looks like. It stays one until
+   it closes: the launcher that leads to Steam may close while the game goes on. */
+static int known_game(DWORD pid)
+{
+    if (pid != g_known.pid || GetTickCount() - g_known.at >= KNOWN_MS) {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        PROCESSENTRY32W e;
+        g_known.pid = pid;
+        g_known.at = GetTickCount();
+        g_known.game = 0;
+        if (snap != INVALID_HANDLE_VALUE) {
+            if (find_program(snap, pid, &e) && ((pid == g_known.last && !wcscmp(e.szExeFile, g_known.last_exe)) ||
+                                                windows_knows(e.szExeFile) || from_steam(snap, e))) {
+                g_known.game = 1;
+                g_known.last = pid;
+                wcscpy(g_known.last_exe, e.szExeFile);
+            }
+            CloseHandle(snap);
+        }
+    }
+    return g_known.game;
+}
+
+/* Programs that run next to a game that is protected by an anti-cheat, by how their names start. */
+static const struct { const wchar_t *program, *name; } ANTI_CHEATS[] = {
+    {L"EasyAntiCheat.exe", L"Easy Anti-Cheat"}, {L"EasyAntiCheat_EOS.exe", L"Easy Anti-Cheat"},
+    {L"BEService", L"BattlEye"}, {L"EAAntiCheat.GameService", L"EA Javelin Anticheat"}, {L"vgc.exe", L"Riot Vanguard"},
+    {L"faceitclient.exe", L"FACEIT Anti-Cheat"}, {L"faceitservice.exe", L"FACEIT Anti-Cheat"},
+};
+
+/* The name of an anti-cheat that is running now, or NULL. */
+static const wchar_t *anti_cheat_running(void)
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    const wchar_t *found = NULL;
+    PROCESSENTRY32W e;
+
+    if (snap == INVALID_HANDLE_VALUE)
+        return NULL;
+    e.dwSize = sizeof e;
+    for (BOOL ok = Process32FirstW(snap, &e); ok && !found; ok = Process32NextW(snap, &e))
+        for (size_t i = 0; i < sizeof ANTI_CHEATS / sizeof ANTI_CHEATS[0]; i++)
+            if (!_wcsnicmp(e.szExeFile, ANTI_CHEATS[i].program, wcslen(ANTI_CHEATS[i].program)))
+                found = ANTI_CHEATS[i].name;
+    CloseHandle(snap);
+    return found;
+}
+
 #define CANNOT_TELL ((DWORD)-1)
 
-/* The process ID of the full-screen game in front, 0 = there is none, CANNOT_TELL = for example while a
-   permission prompt is open. Only looks at the window; never opens the program it belongs to. */
+/* The process ID of the game in front, 0 = there is none, CANNOT_TELL = for example while a permission prompt
+   is open. Only looks at the window and at records; never opens the program it belongs to. */
 static DWORD game_in_front(void)
 {
     HWND w = GetForegroundWindow();
@@ -1651,7 +1784,12 @@ static DWORD game_in_front(void)
         return CANNOT_TELL;
     if (FAILED(SHQueryUserNotificationState(&state)))
         state = QUNS_ACCEPTS_NOTIFICATIONS;
-    return looks_like_game(cls, GetWindowLongW(w, GWL_STYLE), &r, &mi.rcMonitor, state) ? pid : 0;
+    return looks_like_game(cls, GetWindowLongW(w, GWL_STYLE), &r, &mi.rcMonitor, state) || known_game(pid) ? pid : 0;
+}
+
+static void note_switch(void)
+{
+    InterlockedExchange64(&g_switched_at, (LONG64)GetTickCount64());
 }
 
 /* Takes one look's answer. With change, switches to controller mode as soon as a game is in front, and back once
@@ -1667,12 +1805,17 @@ static void auto_mode(DWORD game, int change)
         if (game == g_auto.game)
             return;
         g_auto.game = game;
-        if (change && InterlockedExchange(&g_mouse_mode, 0))
-            g_auto.ours = 1;
+        if (change) {
+            note_switch();
+            if (InterlockedExchange(&g_mouse_mode, 0))
+                g_auto.ours = 1;
+        }
     } else if (g_auto.game && ++g_auto.away >= LEAVE_LOOKS) {
         g_auto.game = 0;
-        if (g_auto.ours)
+        if (g_auto.ours) {
+            note_switch();
             InterlockedExchange(&g_mouse_mode, 1);
+        }
     }
 }
 
@@ -1705,6 +1848,11 @@ static LRESULT CALLBACK wndproc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
     }
     if (msg == WM_TIMER && wp == TIMER_INI) {
         settings_reload(1, 1);
+        return 0;
+    }
+    if (msg == WM_TIMER && wp == TIMER_ANTI_CHEAT) {
+        if (g_ui_cfg.close_for_anti_cheat && (g_closing_for = anti_cheat_running()) != NULL)
+            PostQuitMessage(0);
         return 0;
     }
     if (msg == WM_TIMER && wp == TIMER_GAME) {
@@ -1827,10 +1975,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     }
     ini_changed();
     settings_reload(1, 0);
+    if (g_ui_cfg.close_for_anti_cheat && (g_closing_for = anti_cheat_running()) != NULL) {
+        wchar_t text[400];
+        _snwprintf(text, 400, L"%ls is running, so switch2mouse did not start. Start it again when that has closed.\n\n"
+                   L"To start it anyway, set close_for_anti_cheat = 0 under [games] in switch2mouse.ini.", g_closing_for);
+        text[399] = 0;
+        CloseHandle(mutex); /* so another start is not told that it is already running */
+        MessageBoxW(NULL, text, L"switch2mouse", MB_ICONINFORMATION);
+        return 0;
+    }
     g_mouse_mode = g_cfg_new.start_in_mouse_mode;
     tray_update(1);
     SetTimer(g_wnd, TIMER_INI, 1000, NULL);
     SetTimer(g_wnd, TIMER_GAME, GAME_MS, NULL);
+    SetTimer(g_wnd, TIMER_ANTI_CHEAT, ANTI_CHEAT_MS, NULL);
 
     thread = CreateThread(NULL, 0, worker, NULL, 0, NULL);
     while (GetMessageW(&m, NULL, 0, 0) > 0) {
@@ -1839,6 +1997,23 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     }
     InterlockedExchange(&g_quit, 1);
     WaitForSingleObject(thread, 3000);
+    if (g_closing_for) { /* nothing is sent any more; only say why */
+        KillTimer(g_wnd, TIMER_INI);
+        KillTimer(g_wnd, TIMER_GAME);
+        KillTimer(g_wnd, TIMER_ANTI_CHEAT);
+        DestroyWindow(g_osd);
+        g_osd = NULL;
+        g_nid.uFlags = NIF_INFO;
+        g_nid.dwInfoFlags = NIIF_INFO;
+        wcscpy(g_nid.szInfoTitle, L"switch2mouse has closed");
+        _snwprintf(g_nid.szInfo, 255, L"%ls is running. Start switch2mouse again after the game.", g_closing_for);
+        Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+        /* keep answering messages meanwhile, so the game that is starting never waits for this */
+        for (DWORD t = GetTickCount(); GetTickCount() - t < NOTICE_MS;
+             MsgWaitForMultipleObjects(0, NULL, FALSE, 100, QS_ALLINPUT))
+            while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE))
+                DispatchMessageW(&m);
+    }
     Shell_NotifyIconW(NIM_DELETE, &g_nid);
     CloseHandle(mutex);
     return 0;
