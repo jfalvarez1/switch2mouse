@@ -88,7 +88,8 @@
 #define IDI_TRAY_OFF        4
 #define TIMER_OSD 2
 #define TIMER_GAME 3
-#define GAME_MS 250 /* time between two looks at the front window */
+#define GAME_MS     50 /* time between two looks at the front window */
+#define LEAVE_LOOKS 10 /* looks in a row without the game before it counts as left */
 
 static const struct { const char *name; int code; } BUTTONS[] = {
     {"A", BTN_A}, {"B", BTN_B}, {"X", BTN_X}, {"Y", BTN_Y},
@@ -177,9 +178,9 @@ static volatile LONG g_connected;
 
 /* UI thread: what auto_mode knows about the front window. */
 static struct {
-    int game; /* a full-screen game is in front */
-    int seen; /* the latest look, not yet confirmed by a second one */
-    int ours; /* controller mode was set for the game, so undo it afterwards */
+    DWORD game; /* process ID of the full-screen game in front, 0 = none */
+    int away;   /* looks in a row without it */
+    int ours;   /* controller mode was set for the game, so undo it afterwards */
 } g_auto;
 
 static HWND g_osd;
@@ -1601,62 +1602,78 @@ static int autostart_set(int on)
                            (DWORD)((wcslen(exe) + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
 }
 
-/* Window types that can fill the screen without being a game: parts of Windows, browsers and apps built on them,
-   the MPC-HC video player and Remote Desktop. */
+/* Window types that can fill the screen without being a game. */
 static const wchar_t *NOT_GAMES[] = {
-    L"Progman", L"WorkerW", L"Windows.UI.Core.CoreWindow", L"XamlExplorerHostIslandWindow",
-    L"Chrome_WidgetWin_1", L"MozillaWindowClass", L"MediaPlayerClassicW", L"TscShellContainerClass",
+    L"Progman", L"WorkerW", L"Windows.UI.Core.CoreWindow", L"XamlExplorerHostIslandWindow", /* desktop, Start, Task View */
+    L"WindowsScreenSaverClass", L"D3DSaverWndClass", L"Blank Screen Saver", /* the ones that come with Windows */
+    L"CabinetWClass", L"CASCADIA_HOSTING_WINDOW_CLASS", L"ConsoleWindowClass", /* File Explorer, Terminal, old console */
+    L"WinUIDesktopWin32WindowClass", L"#32770", /* newer Windows apps such as Photos; dialogs, also JPEGView */
+    L"Chrome_WidgetWin_1", L"MozillaWindowClass", /* browsers and apps built on them */
+    L"MediaPlayerClassicW", L"SUMATRA_PDF_FRAME", L"Zed::Window",
+    L"screenClass", L"TscShellContainerClass", /* PowerPoint slide show, Remote Desktop */
 };
 
-static int looks_like_game(const wchar_t *cls, LONG style, const RECT *win, const RECT *screen, int d3d_fullscreen)
+/* state: what SHQueryUserNotificationState says about the PC as a whole, not about this window. */
+static int looks_like_game(const wchar_t *cls, LONG style, const RECT *win, const RECT *screen,
+                           QUERY_USER_NOTIFICATION_STATE state)
 {
+    const LONG maximized = WS_MAXIMIZE | WS_THICKFRAME;
+
     for (size_t i = 0; i < sizeof NOT_GAMES / sizeof NOT_GAMES[0]; i++)
         if (!wcscmp(cls, NOT_GAMES[i]))
             return 0;
-    if (d3d_fullscreen)
+    if (state == QUNS_NOT_PRESENT) /* a screen saver */
+        return 0;
+    if (win->left > screen->left || win->top > screen->top || win->right < screen->right || win->bottom < screen->bottom)
+        return 0;
+    if (state == QUNS_RUNNING_D3D_FULL_SCREEN)
         return 1;
-    return (style & WS_CAPTION) != WS_CAPTION && win->left <= screen->left && win->top <= screen->top &&
-           win->right >= screen->right && win->bottom >= screen->bottom;
+    /* a maximized window covers the screen too when the taskbar hides itself */
+    return (style & WS_CAPTION) != WS_CAPTION && (style & maximized) != maximized;
 }
 
-/* 1 = a full-screen game is in front, 0 = not, -1 = cannot tell (for example while a permission prompt is open).
-   Only looks at the window; never opens the program it belongs to. */
-static int game_in_front(void)
+#define CANNOT_TELL ((DWORD)-1)
+
+/* The process ID of the full-screen game in front, 0 = there is none, CANNOT_TELL = for example while a
+   permission prompt is open. Only looks at the window; never opens the program it belongs to. */
+static DWORD game_in_front(void)
 {
     HWND w = GetForegroundWindow();
     QUERY_USER_NOTIFICATION_STATE state;
     MONITORINFO mi;
     wchar_t cls[64];
+    DWORD pid = 0;
     RECT r;
 
     mi.cbSize = sizeof mi;
-    if (!w || !GetClassNameW(w, cls, 64) || !GetWindowRect(w, &r) ||
+    if (!w || !GetClassNameW(w, cls, 64) || !GetWindowRect(w, &r) || !GetWindowThreadProcessId(w, &pid) || !pid ||
         !GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mi))
-        return -1;
+        return CANNOT_TELL;
     if (FAILED(SHQueryUserNotificationState(&state)))
         state = QUNS_ACCEPTS_NOTIFICATIONS;
-    return looks_like_game(cls, GetWindowLongW(w, GWL_STYLE), &r, &mi.rcMonitor, state == QUNS_RUNNING_D3D_FULL_SCREEN);
+    return looks_like_game(cls, GetWindowLongW(w, GWL_STYLE), &r, &mi.rcMonitor, state) ? pid : 0;
 }
 
-/* Takes one look's answer. Two equal ones in a row switch to controller mode for a game, and back after it,
-   unless the mode was changed by hand meanwhile. */
-static void auto_mode(int game)
+/* Takes one look's answer. With change, switches to controller mode as soon as a game is in front, and back once
+   it has been away for a moment, unless the mode was changed by hand meanwhile. */
+static void auto_mode(DWORD game, int change)
 {
-    if (game < 0)
+    if (game == CANNOT_TELL)
         return;
-    if (g_mouse_mode)
+    if (g_mouse_mode || !change)
         g_auto.ours = 0;
-    if (game != g_auto.seen) {
-        g_auto.seen = game;
-        return;
+    if (game) {
+        g_auto.away = 0;
+        if (game == g_auto.game)
+            return;
+        g_auto.game = game;
+        if (change && InterlockedExchange(&g_mouse_mode, 0))
+            g_auto.ours = 1;
+    } else if (g_auto.game && ++g_auto.away >= LEAVE_LOOKS) {
+        g_auto.game = 0;
+        if (g_auto.ours)
+            InterlockedExchange(&g_mouse_mode, 1);
     }
-    if (game == g_auto.game)
-        return;
-    g_auto.game = game;
-    if (game)
-        g_auto.ours = InterlockedExchange(&g_mouse_mode, 0) != 0;
-    else if (g_auto.ours)
-        InterlockedExchange(&g_mouse_mode, 1);
 }
 
 static LRESULT CALLBACK wndproc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
@@ -1691,8 +1708,8 @@ static LRESULT CALLBACK wndproc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     if (msg == WM_TIMER && wp == TIMER_GAME) {
-        int was = g_auto.game;
-        auto_mode(g_ui_cfg.auto_game ? game_in_front() : 0);
+        DWORD was = g_auto.game;
+        auto_mode(game_in_front(), g_ui_cfg.auto_game);
         if (g_auto.game != was)
             osd_refresh(0);
         return 0;

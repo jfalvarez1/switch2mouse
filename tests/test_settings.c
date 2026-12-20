@@ -1,17 +1,24 @@
-/* Tests for switch2mouse.ini parsing, controller report decoding and the Start at sign-in entry.
+/* Tests for switch2mouse.ini parsing, controller reports, full-screen games and the Start at sign-in entry.
    Build and run with tests\run.cmd. */
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0A00
 #define UNICODE
 #define _UNICODE
 #include <windows.h>
+#include <shellapi.h>
 
 /* The tests never touch the real mouse: movement and wheel turns are added up here instead. */
-static struct { int moves, dx, dy, wheel, other; DWORD last; } sent;
+static struct { int moves, dx, dy, wheel, other, downs, ups; DWORD last; } sent;
 static UINT record_input(UINT n, INPUT *in, int size)
 {
     (void)size;
     if (in->type != INPUT_MOUSE || (in->mi.dwFlags & ~(DWORD)(MOUSEEVENTF_MOVE | MOUSEEVENTF_WHEEL))) {
+        const DWORD up = MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTUP | MOUSEEVENTF_MIDDLEUP | MOUSEEVENTF_XUP;
+        const DWORD down = MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_MIDDLEDOWN | MOUSEEVENTF_XDOWN;
+        if (in->type == INPUT_MOUSE ? in->mi.dwFlags & up : in->ki.dwFlags & KEYEVENTF_KEYUP)
+            sent.ups++;
+        else if (in->type != INPUT_MOUSE || (in->mi.dwFlags & down))
+            sent.downs++;
         sent.other++;
     } else if (in->mi.dwFlags & MOUSEEVENTF_WHEEL) {
         sent.wheel += (int)in->mi.mouseData;
@@ -24,6 +31,17 @@ static UINT record_input(UINT n, INPUT *in, int size)
     return n;
 }
 #define SendInput record_input
+
+/* The tests also say which window is in front, whose it is, and what Windows reports about the screen. */
+static HWND front;
+static DWORD front_pid;
+static QUERY_USER_NOTIFICATION_STATE front_state = QUNS_ACCEPTS_NOTIFICATIONS;
+static HWND test_front(void) { return front; }
+static DWORD test_pid(HWND w, DWORD *pid) { (void)w; *pid = front_pid; return 1; }
+static HRESULT test_state(QUERY_USER_NOTIFICATION_STATE *s) { *s = front_state; return S_OK; }
+#define GetForegroundWindow test_front
+#define GetWindowThreadProcessId test_pid
+#define SHQueryUserNotificationState test_state
 #define wWinMain switch2mouse_wWinMain_unused
 #include "../switch2mouse.c"
 
@@ -121,6 +139,7 @@ static void test_shipped_file(const char *path)
     CHECK(bound(&s, "CAPTURE")->toggle && !bound(&s, "L")->mouse && !bound(&s, "L")->nkeys);
     CHECK(bound(&s, "LSTICK")->mouse == 1 && bound(&s, "LSTICK")->keys[0] == VK_CONTROL);
     CHECK(count_bound(&s) == 5);
+    CHECK(s.auto_game == 1);
 }
 
 static void test_bad_file(void)
@@ -556,80 +575,254 @@ static void test_game_window(void)
     static const RECT screen = {0, 0, 2560, 1440}, left_screen = {-1920, 0, 0, 1080};
     static const RECT maximized = {-8, -8, 2568, 1400}, over_taskbar = {-8, -8, 2568, 1448}, window = {100, 100, 1380, 820};
     const LONG popup = (LONG)(WS_POPUP | WS_VISIBLE), framed = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+    const LONG own_title_bar = popup | WS_MAXIMIZE | WS_THICKFRAME;
+    const QUERY_USER_NOTIFICATION_STATE normal = QUNS_ACCEPTS_NOTIFICATIONS, busy = QUNS_BUSY, d3d = QUNS_RUNNING_D3D_FULL_SCREEN;
+    /* each seen full screen on a real PC, except Firefox, Remote Desktop and PowerPoint (names from their files or source) */
+    static const wchar_t *others[] = {
+        L"Progman", L"WorkerW", L"Windows.UI.Core.CoreWindow", L"XamlExplorerHostIslandWindow",
+        L"WindowsScreenSaverClass", L"D3DSaverWndClass", L"Blank Screen Saver",
+        L"CabinetWClass", L"CASCADIA_HOSTING_WINDOW_CLASS", L"ConsoleWindowClass", L"WinUIDesktopWin32WindowClass", L"#32770",
+        L"Chrome_WidgetWin_1", L"MozillaWindowClass", L"MediaPlayerClassicW", L"SUMATRA_PDF_FRAME", L"Zed::Window",
+        L"screenClass", L"TscShellContainerClass",
+    };
 
-    CHECK(looks_like_game(L"UnrealWindow", popup, &screen, &screen, 0));
-    CHECK(looks_like_game(L"UnrealWindow", popup, &left_screen, &left_screen, 0));
-    CHECK(!looks_like_game(L"UnrealWindow", popup, &left_screen, &screen, 0));
-    CHECK(!looks_like_game(L"UnrealWindow", framed, &window, &screen, 0));
-    CHECK(!looks_like_game(L"UnrealWindow", framed, &maximized, &screen, 0));
-    CHECK(!looks_like_game(L"CabinetWClass", framed, &over_taskbar, &screen, 0)); /* maximized, taskbar hides itself */
-    CHECK(looks_like_game(L"Old game", framed, &screen, &screen, 1));             /* Direct3D has the whole screen */
-
-    CHECK(!looks_like_game(L"Progman", popup, &screen, &screen, 0));
-    CHECK(!looks_like_game(L"WorkerW", popup, &screen, &screen, 0));
-    CHECK(!looks_like_game(L"Windows.UI.Core.CoreWindow", popup, &screen, &screen, 0));
-    CHECK(!looks_like_game(L"Chrome_WidgetWin_1", popup, &screen, &screen, 0)); /* a video in Brave */
-    CHECK(!looks_like_game(L"MozillaWindowClass", popup, &screen, &screen, 0));
-    CHECK(!looks_like_game(L"MediaPlayerClassicW", popup, &screen, &screen, 0));
-    CHECK(!looks_like_game(L"TscShellContainerClass", popup, &screen, &screen, 0));
+    CHECK(looks_like_game(L"UnrealWindow", popup, &screen, &screen, busy));
+    CHECK(looks_like_game(L"UnrealWindow", popup, &left_screen, &left_screen, busy));
+    CHECK(!looks_like_game(L"UnrealWindow", popup, &left_screen, &screen, normal));
+    CHECK(!looks_like_game(L"UnrealWindow", framed, &window, &screen, normal));
+    CHECK(!looks_like_game(L"UnrealWindow", framed, &maximized, &screen, normal));
+    CHECK(!looks_like_game(L"Some app", framed, &over_taskbar, &screen, normal));        /* maximized, taskbar hides itself */
+    CHECK(!looks_like_game(L"Some app", own_title_bar, &over_taskbar, &screen, normal)); /* same, with its own title bar */
+    CHECK(looks_like_game(L"Old game", framed, &screen, &screen, d3d));
+    CHECK(!looks_like_game(L"Some app", framed, &window, &screen, d3d)); /* next to a game on another screen */
+    CHECK(!looks_like_game(L"Other saver", popup, &screen, &screen, QUNS_NOT_PRESENT));
+    for (size_t i = 0; i < sizeof others / sizeof others[0]; i++) {
+        if (looks_like_game(others[i], popup, &screen, &screen, busy) || looks_like_game(others[i], popup, &screen, &screen, d3d))
+            printf("taken for a game: %ls\n", others[i]);
+        CHECK(!looks_like_game(others[i], popup, &screen, &screen, busy) && !looks_like_game(others[i], popup, &screen, &screen, d3d));
+    }
 }
 
-static void seen_twice(int game)
+/* Real windows that are never shown: a full-screen game, and something that is not one. */
+static HWND game_window, other_window;
+
+static void make_windows(void)
 {
-    auto_mode(game);
-    auto_mode(game);
+    WNDCLASSW wc = {0};
+    int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.lpszClassName = L"switch2mouse-test-game";
+    RegisterClassW(&wc);
+    game_window = CreateWindowExW(0, wc.lpszClassName, L"", WS_POPUP, 0, 0, w, h, NULL, NULL, NULL, NULL);
+    other_window = CreateWindowExW(0, wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW, 50, 50, 400, 300, NULL, NULL, NULL, NULL);
+    CHECK(game_window && other_window);
+}
+
+/* Looks at the front window a number of times, the way the program's own timer does. */
+static void look(HWND w, DWORD pid, int times)
+{
+    front = w;
+    front_pid = pid;
+    while (times--)
+        wndproc(NULL, WM_TIMER, TIMER_GAME, 0);
+}
+
+static void start_auto(int mouse_mode)
+{
+    settings_defaults(&g_ui_cfg);
+    memset(&g_auto, 0, sizeof g_auto);
+    g_mouse_mode = mouse_mode;
 }
 
 /* The mode follows the game, but a change made by hand wins. */
 static void test_auto_mode(void)
 {
-    memset(&g_auto, 0, sizeof g_auto);
-    g_mouse_mode = 1;
-    auto_mode(1);
-    CHECK(g_mouse_mode == 1 && !g_auto.game); /* one look is not enough: some windows only flash by */
-    auto_mode(0);
-    auto_mode(1);
-    CHECK(g_mouse_mode == 1);
-    auto_mode(1);
-    CHECK(g_mouse_mode == 0 && g_auto.game);
-    seen_twice(-1); /* cannot tell, e.g. a permission prompt: no change */
-    CHECK(g_mouse_mode == 0 && g_auto.game);
-    seen_twice(0);
-    CHECK(g_mouse_mode == 1 && !g_auto.game);
+    enum { GAME = 100, GAME2 = 200, OTHER = 300 };
 
-    seen_twice(1); /* toggled back to mouse mode during the game: stays */
-    g_mouse_mode = 1;
-    seen_twice(1);
+    start_auto(1);
+    look(other_window, OTHER, 30);
     CHECK(g_mouse_mode == 1);
-    g_mouse_mode = 0; /* and to controller mode again: stays after the game too */
-    seen_twice(1);
-    seen_twice(0);
+    look(game_window, GAME, 1); /* at once: nothing more may reach the game */
+    CHECK(g_mouse_mode == 0);
+    look(other_window, OTHER, LEAVE_LOOKS - 1); /* only a moment away from the game: no back and forth */
+    CHECK(g_mouse_mode == 0);
+    look(game_window, GAME, 1);
+    look(other_window, OTHER, LEAVE_LOOKS - 1);
+    CHECK(g_mouse_mode == 0);
+    look(NULL, 0, 100); /* cannot tell, e.g. during a permission prompt: no change */
+    CHECK(g_mouse_mode == 0);
+    look(other_window, OTHER, 1);
+    CHECK(g_mouse_mode == 1);
+    look(game_window, GAME, 1); /* back in the same game */
     CHECK(g_mouse_mode == 0);
 
-    seen_twice(1); /* already in controller mode before the game: not changed afterwards */
-    seen_twice(0);
+    g_mouse_mode = 1; /* changed by hand during the game: stays */
+    look(game_window, GAME, 50);
+    CHECK(g_mouse_mode == 1);
+    look(game_window, GAME2, 1); /* straight into another game: that one gets no input */
     CHECK(g_mouse_mode == 0);
+    look(other_window, OTHER, LEAVE_LOOKS);
+    CHECK(g_mouse_mode == 1);
+
+    look(game_window, GAME, 1); /* straight from one game into the next, and back to mouse mode after both */
+    look(game_window, GAME2, 1);
+    CHECK(g_mouse_mode == 0);
+    look(other_window, OTHER, LEAVE_LOOKS);
+    CHECK(g_mouse_mode == 1);
+
+    look(game_window, GAME, 1); /* to mouse mode and to controller mode again by hand: stays after the game */
     g_mouse_mode = 1;
-    memset(&g_auto, 0, sizeof g_auto);
+    look(game_window, GAME, 1);
+    g_mouse_mode = 0;
+    look(game_window, GAME, 1);
+    look(other_window, OTHER, 50);
+    CHECK(g_mouse_mode == 0);
+
+    start_auto(0); /* already in controller mode before the game: not changed afterwards */
+    look(game_window, GAME, 5);
+    look(other_window, OTHER, 50);
+    CHECK(g_mouse_mode == 0);
+
+    start_auto(1); /* switched off in the settings */
+    g_ui_cfg.auto_game = 0;
+    look(game_window, GAME, 50);
+    CHECK(g_mouse_mode == 1);
+    look(other_window, OTHER, 50);
+    CHECK(g_mouse_mode == 1);
+
+    start_auto(1); /* switched off during a game: the mode stays as it is */
+    look(game_window, GAME, 5);
+    g_ui_cfg.auto_game = 0;
+    look(game_window, GAME, 5);
+    look(other_window, OTHER, 50);
+    CHECK(g_mouse_mode == 0);
+    start_auto(1);
 }
 
-/* No status label over a game, whatever [overlay] says. */
+/* No status label over a game, whatever [overlay] and [games] say, and the label is back after the game. */
 static void test_no_label_over_game(void)
 {
-    settings_defaults(&g_ui_cfg);
     g_osd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"", WS_POPUP, -32000, -32000, 1, 1,
                             NULL, NULL, NULL, NULL);
     CHECK(g_osd != NULL);
-    for (g_ui_cfg.overlay = 1; g_ui_cfg.overlay <= 2; g_ui_cfg.overlay++) {
-        osd_refresh(1);
+    for (int i = 0; i < 4; i++) {
+        start_auto(i & 1);
+        g_ui_cfg.auto_game = i >> 1;
+        g_ui_cfg.overlay = 2;
+        osd_refresh(0);
         CHECK(IsWindowVisible(g_osd));
-        g_auto.game = 1;
-        osd_refresh(1);
+        look(game_window, 100, 1);
         CHECK(!IsWindowVisible(g_osd));
-        g_auto.game = 0;
+        osd_refresh(1); /* the mode is changed during the game */
+        CHECK(!IsWindowVisible(g_osd));
+        look(other_window, 300, LEAVE_LOOKS);
+        CHECK(IsWindowVisible(g_osd));
     }
+    g_ui_cfg.overlay = 1;
+    osd_refresh(1); /* just popped up when the game starts */
+    CHECK(IsWindowVisible(g_osd));
+    look(game_window, 100, 1);
+    CHECK(!IsWindowVisible(g_osd));
+    osd_refresh(1);
+    CHECK(!IsWindowVisible(g_osd));
     DestroyWindow(g_osd);
     g_osd = NULL;
+    start_auto(1);
+}
+
+static DWORD WINAPI read_thread(LPVOID pad)
+{
+    static const PadCal cal = {{2048, 2048, 1600, 1600, 1600, 1600}, {2048, 2048, 1600, 1600, 1600, 1600}};
+    read_reports(pad, &cal);
+    return 0;
+}
+
+/* Sends the same report again and again for a while, as a controller does. */
+static void feed(HANDLE pipe, const UCHAR report[64], int ms)
+{
+    DWORD start = GetTickCount(), n;
+    do {
+        WriteFile(pipe, report, 64, &n, NULL);
+        Sleep(4);
+    } while (GetTickCount() - start < (DWORD)ms);
+}
+
+/* Presses a button in a report of either controller. */
+static void press(UCHAR *report, int btn)
+{
+    if (report[0] == REPORT_PRO) {
+        report[btn >> 8] |= (UCHAR)(btn & 0xFF);
+        return;
+    }
+    for (size_t i = 0; i < sizeof UNIFIED_BUTTONS / sizeof UNIFIED_BUTTONS[0]; i++)
+        if (UNIFIED_BUTTONS[i].btn == btn)
+            report[UNIFIED_BUTTONS[i].byte - 2] |= UNIFIED_BUTTONS[i].bit;
+}
+
+/* The real reading loop with a pretend controller: in controller mode nothing is sent, and nothing stays held.
+   Once with Switch 2 reports, once with Switch 1 reports and the steps in between. */
+static void test_input_stops(int model)
+{
+    static const wchar_t name[] = L"\\\\.\\pipe\\switch2mouse-test-reports";
+    UCHAR rest[64] = {model == 1 ? REPORT_SW1_FULL : REPORT_PRO}, hold[64], all[64], capture[64];
+    HANDLE pipe, thread;
+    Pad pad;
+    int moves, wheel;
+
+    pack12(rest + 6, 2048, 2048);
+    pack12(rest + 9, 2048, 2048);
+    memcpy(capture, rest, sizeof rest);
+    press(capture, BTN_CAPTURE);
+    memcpy(hold, rest, sizeof rest); /* B held, cursor and scrolling at full speed */
+    press(hold, BTN_B);
+    pack12(hold + 6, 2048 + 1600, 2048);
+    pack12(hold + 9, 2048, 2048 + 1600);
+    memcpy(all, hold, sizeof hold);
+    press(all, BTN_A);
+    press(all, BTN_R);
+
+    settings_defaults(&w_cfg);
+    w_cfg.toggle_sound = 0;
+    g_mouse_mode = 1;
+    memset(&sent, 0, sizeof sent);
+    memset(&pad, 0, sizeof pad);
+    pipe = CreateNamedPipeW(name, PIPE_ACCESS_OUTBOUND, PIPE_TYPE_MESSAGE | PIPE_WAIT, 1, 4096, 4096, 0, NULL);
+    pad.h = CreateFileW(name, GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    CHECK(pipe != INVALID_HANDLE_VALUE && pad.h != INVALID_HANDLE_VALUE);
+    pad.model = model == 1; /* not 2: that would set the lights of a real controller */
+    pad.inlen = 64;
+    thread = CreateThread(NULL, 0, read_thread, &pad, 0, NULL);
+
+    feed(pipe, hold, 150);
+    CHECK(sent.downs == 1 && sent.ups == 0 && sent.moves > 5 && sent.wheel > 0);
+
+    g_mouse_mode = 0; /* as when a game comes to the front */
+    feed(pipe, hold, 100);
+    CHECK(sent.downs == 1 && sent.ups == 1); /* B is let go, once */
+    moves = sent.moves;
+    wheel = sent.wheel;
+    feed(pipe, all, 150);
+    CHECK(sent.moves == moves && sent.wheel == wheel && sent.downs == 1 && sent.ups == 1);
+
+    g_mouse_mode = 1; /* and back, with B still held: that is not a new click */
+    feed(pipe, hold, 150);
+    CHECK(sent.moves > moves && sent.wheel > wheel && sent.downs == 1 && sent.ups == 1);
+
+    feed(pipe, rest, 50);
+    feed(pipe, capture, 50); /* the toggle button still works both ways */
+    CHECK(g_mouse_mode == 0);
+    feed(pipe, rest, 50);
+    feed(pipe, capture, 50);
+    CHECK(g_mouse_mode == 1 && sent.downs == 1 && sent.ups == 1);
+
+    g_quit = 1;
+    feed(pipe, rest, 20);
+    CHECK(WaitForSingleObject(thread, 2000) == WAIT_OBJECT_0);
+    g_quit = 0;
+    g_connected = 0;
+    CloseHandle(thread);
+    CloseHandle(pad.h);
+    CloseHandle(pipe);
 }
 
 static void test_games_setting(void)
@@ -714,9 +907,12 @@ int main(int argc, char **argv)
     test_switch1_packets();
     test_switch1_startup();
     test_smooth_motion();
+    make_windows();
     test_game_window();
     test_auto_mode();
     test_no_label_over_game();
+    test_input_stops(2);
+    test_input_stops(1);
     test_games_setting();
     test_autostart();
     printf(fails ? "%d check(s) FAILED\n" : "all checks passed\n", fails);
