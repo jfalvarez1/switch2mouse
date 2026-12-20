@@ -151,6 +151,12 @@ static void test_shipped_file(const char *path)
     MultiByteToWideChar(CP_UTF8, 0, path, -1, g_ini, MAX_PATH);
     text = read_text_file(g_ini);
     CHECK(text != NULL && strstr(text, "LSTICK = ctrl+left_click"));
+    for (int i = 0; text && i < NBUTTONS; i++) {
+        char line[64];
+        snprintf(line, sizeof line, "\n%s =", BUTTONS[i].name);
+        const char *entry = strstr(text, line);
+        CHECK(entry && !strstr(entry + 1, line));
+    }
     free(text);
     settings_load(&s, err, sizeof err);
     if (err[0])
@@ -163,6 +169,17 @@ static void test_shipped_file(const char *path)
     CHECK(bound(&s, "LSTICK")->mouse == 1 && bound(&s, "LSTICK")->keys[0] == VK_CONTROL);
     CHECK(count_bound(&s) == 5);
     CHECK(s.auto_game == 1 && s.close_for_anti_cheat == 1);
+
+    /* Each entry, including the defaults, can be reassigned and cleared independently. */
+    for (int i = 0; i < NBUTTONS; i++) {
+        CHECK(!apply_setting(&s, "buttons", BUTTONS[i].name, "enter"));
+        CHECK(s.bind[i].nkeys == 1 && s.bind[i].keys[0] == VK_RETURN);
+        CHECK(!s.bind[i].toggle && !s.bind[i].mouse);
+    }
+    for (int i = 0; i < NBUTTONS; i++) {
+        CHECK(!apply_setting(&s, "buttons", BUTTONS[i].name, ""));
+        CHECK(count_bound(&s) == NBUTTONS - i - 1);
+    }
 }
 
 static void test_bad_file(void)
